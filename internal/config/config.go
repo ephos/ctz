@@ -71,7 +71,11 @@ type Config struct {
 	RateDelay float64
 	// Concurrency is how many targets are scanned at once; 0 means 1.
 	Concurrency int
-	Ports       string
+	// EnumerateFirst holds every scan until all zones have been enumerated,
+	// as the original script does. By default a zone's targets are scanned as
+	// soon as that zone is enumerated.
+	EnumerateFirst bool
+	Ports          string
 
 	OutJSON bool
 	// ConnectedOnly leaves targets that did not resolve or have no open ports

@@ -405,3 +405,140 @@ func hasWindowTitle(c tea.Cmd, want string) bool {
 	}
 	return fmt.Sprintf("%v", msg) == want
 }
+
+func TestProgressWhileZonesAreStillEnumerating(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	m := newModel("")
+	m.showDeps = false
+	m.now = func() time.Time { return now }
+	m.phase, m.stages, m.started, m.enumerating = phaseRunning, map[string]stageInfo{}, now, true
+	m.events = make(chan tea.Msg, 16)
+	send := func(e runner.Event) {
+		next, _ := m.Update(eventMsg(e))
+		m = next.(Model)
+	}
+	view := func() string { return ansi.ReplaceAllString(m.View(), "") }
+
+	// First zone released: two targets known, more zones to come.
+	send(runner.Event{Queued: 2, Enumerating: true})
+	send(runner.Event{Index: 1, Total: 2, Target: "a.example.com"})
+	now = now.Add(30 * time.Second)
+	send(runner.Event{Target: "a.example.com", Finished: true})
+	if v := view(); !strings.Contains(v, "(1/2+ done)") && !strings.Contains(v, "1/2+ targets done") {
+		t.Errorf("the total should be marked as a lower bound:\n%s", v)
+	}
+	if got := m.timing(); got != "elapsed 30s · more targets may be added" {
+		t.Errorf("no time estimate while zones are still being enumerated: %q", got)
+	}
+	send(runner.Event{Index: 2, Total: 2, Target: "b.example.com"})
+	send(runner.Event{Target: "b.example.com", Finished: true})
+	if v := view(); !strings.Contains(v, "Enumerating the next zone (2/2+ targets done)") || !strings.Contains(v, "Waiting for the next zone to finish enumerating") {
+		t.Errorf("idle workers while a zone enumerates:\n%s", v)
+	}
+
+	// Last zone released: the total is final and the estimate comes back.
+	send(runner.Event{Queued: 6, Enumerating: false})
+	if m.total != 6 || m.enumerating || m.bar.Percent() != 2.0/6.0 {
+		t.Errorf("total=%d enumerating=%v bar=%v", m.total, m.enumerating, m.bar.Percent())
+	}
+	send(runner.Event{Index: 3, Total: 6, Target: "c.example.com"})
+	if v := view(); !strings.Contains(v, "(2/6 done)") || !strings.Contains(m.timing(), "left") {
+		t.Errorf("final total and estimate expected: %q\n%s", m.timing(), v)
+	}
+}
+
+func TestOverallAndZoneProgressBars(t *testing.T) {
+	m := newModel("")
+	m.showDeps = false
+	m.phase, m.stages, m.enumerating = phaseRunning, map[string]stageInfo{}, true
+	m.events = make(chan tea.Msg, 16)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m = next.(Model)
+	send := func(e runner.Event) {
+		next, _ := m.Update(eventMsg(e))
+		m = next.(Model)
+	}
+	view := func() string { return ansi.ReplaceAllString(m.View(), "") }
+	near := func(got, want float64) bool { return got > want-0.001 && got < want+0.001 }
+
+	// The zone count arrives first, so both bars show while the first zone is
+	// still being enumerated.
+	send(runner.Event{Zones: 4})
+	if v := view(); !strings.Contains(v, "Overall") || !strings.Contains(v, "0 of 4 zones done") || !strings.Contains(v, "first zone · enumerating") {
+		t.Fatalf("both bars should show from the start:\n%s", v)
+	}
+	if len(m.log) != 0 {
+		t.Errorf("the zone count is not a log line: %v", m.log)
+	}
+
+	// Zone one of four is enumerated: 2 targets.
+	send(runner.Event{ZoneReady: true, Zone: "one.test", ZoneTargets: 2, Zones: 4})
+	send(runner.Event{Queued: 2, Enumerating: true})
+	if v := view(); !strings.Contains(v, "Overall") || !strings.Contains(v, "0 of 4 zones done") || !strings.Contains(v, "one.test · 0/2 targets") {
+		t.Fatalf("two bars expected with several zones:\n%s", v)
+	}
+	send(runner.Event{Index: 1, Total: 2, Target: "a.one.test", Zone: "one.test"})
+	send(runner.Event{Target: "a.one.test", Zone: "one.test", Finished: true})
+	// Half of one zone out of four.
+	if !near(m.overall.Percent(), 0.125) || !near(m.bar.Percent(), 0.5) {
+		t.Errorf("overall=%v zone=%v, want 0.125 and 0.5", m.overall.Percent(), m.bar.Percent())
+	}
+
+	// Zone two arrives while zone one is still being scanned: the zone bar
+	// stays on zone one and the overall bar does not move backwards.
+	before := m.overall.Percent()
+	send(runner.Event{ZoneReady: true, Zone: "two.test", ZoneTargets: 10, Zones: 4})
+	send(runner.Event{Queued: 12, Enumerating: true})
+	if m.overall.Percent() < before || !near(m.bar.Percent(), 0.5) || !strings.Contains(view(), "one.test · 1/2 targets") {
+		t.Errorf("a new zone must not disturb the bars: overall=%v zone=%v", m.overall.Percent(), m.bar.Percent())
+	}
+	send(runner.Event{Target: "b.one.test", Zone: "one.test", Finished: true})
+	if v := view(); !strings.Contains(v, "1 of 4 zones done") || !strings.Contains(v, "two.test · 0/10 targets") || !near(m.overall.Percent(), 0.25) || !near(m.bar.Percent(), 0) {
+		t.Errorf("zone one done, zone two current: overall=%v zone=%v\n%s", m.overall.Percent(), m.bar.Percent(), v)
+	}
+
+	// A zone whose hosts were all found earlier counts as done at once.
+	send(runner.Event{ZoneReady: true, Zone: "three.test", ZoneTargets: 0, Zones: 4})
+	if !near(m.overall.Percent(), 0.5) || !strings.Contains(view(), "2 of 4 zones done") {
+		t.Errorf("an empty zone should count as done: overall=%v", m.overall.Percent())
+	}
+	for i := 0; i < 10; i++ {
+		send(runner.Event{Target: "x.two.test", Zone: "two.test", Finished: true})
+	}
+	if v := view(); !strings.Contains(v, "next zone · enumerating") || !near(m.overall.Percent(), 0.75) {
+		t.Errorf("waiting for the last zone: overall=%v\n%s", m.overall.Percent(), v)
+	}
+	send(runner.Event{ZoneReady: true, Zone: "four.test", ZoneTargets: 1, Zones: 4})
+	send(runner.Event{Queued: 13, Enumerating: false})
+	send(runner.Event{Target: "four.test", Zone: "four.test", Finished: true})
+	if v := view(); !near(m.overall.Percent(), 1) || !strings.Contains(v, "4 of 4 zones done") || !strings.Contains(v, "all zones · done") {
+		t.Errorf("finished: overall=%v\n%s", m.overall.Percent(), v)
+	}
+
+	// The running screen fits the terminal with two bars.
+	for _, size := range [][2]int{{80, 24}, {120, 30}, {200, 50}} {
+		next, _ := m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+		lines := strings.Split(next.(Model).View(), "\n")
+		if len(lines) > size[1] {
+			t.Errorf("%dx%d: running view is %d rows tall", size[0], size[1], len(lines))
+		}
+		for _, l := range lines {
+			if w := lipgloss.Width(l); w > size[0] {
+				t.Errorf("%dx%d: a row is %d columns wide", size[0], size[1], w)
+				break
+			}
+		}
+	}
+
+	// One zone: a single bar, as before.
+	one := newModel("")
+	one.showDeps = false
+	one.phase, one.stages = phaseRunning, map[string]stageInfo{}
+	one.events = make(chan tea.Msg, 4)
+	n1, _ := one.Update(eventMsg(runner.Event{ZoneReady: true, Zone: "one.test", ZoneTargets: 4, Zones: 1}))
+	n1, _ = n1.(Model).Update(eventMsg(runner.Event{Queued: 4}))
+	n1, _ = n1.(Model).Update(eventMsg(runner.Event{Target: "a", Zone: "one.test", Finished: true}))
+	if got := n1.(Model); strings.Contains(ansi.ReplaceAllString(got.View(), ""), "Overall") || !near(got.bar.Percent(), 0.25) {
+		t.Errorf("a single zone should show one bar: bar=%v", got.bar.Percent())
+	}
+}

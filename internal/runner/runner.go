@@ -57,6 +57,20 @@ type Event struct {
 	// Finished is set once per target when all work on it has ended, whether
 	// or not it was kept in the results.
 	Finished bool
+	// Queued (>0) is how many targets are known so far. It is sent each time a
+	// zone's targets are released for scanning; Enumerating says whether later
+	// zones may still add more.
+	Queued      int
+	Enumerating bool
+	// Zone is the zone a target belongs to, on the events that start and
+	// finish a target. ZoneReady is sent once per zone when its enumeration
+	// ends, with the number of targets it added (ZoneTargets, which leaves out
+	// targets an earlier zone already found) and the number of zones (Zones).
+	// Zones is also sent on its own at the start of the run.
+	Zone        string
+	ZoneReady   bool
+	ZoneTargets int
+	Zones       int
 }
 
 // emit delivers one event at a time, so Emit never runs concurrently.
@@ -146,15 +160,85 @@ func (r *Runner) Run(ctx context.Context) (*model.Output, error) {
 		return nil, fmt.Errorf("no domains found in domains file: %s", cfg.DomainsFile)
 	}
 	r.info("Loaded %d DNS zone(s).", len(domains))
+	r.emit(Event{Zones: len(domains)}) // known before any zone is enumerated
 
-	all := map[string]bool{}
-	for _, root := range domains {
+	hc := &hints.Collector{}
+	// Redirects that leave the scanned zones are recorded, never followed: the
+	// answer from another site is not evidence about the target, and requesting
+	// it would take the scan out of scope (or into the operator's own network).
+	client := httpev.ScopedClient(time.Duration(cfg.HTTPTimeout)*time.Second, domains)
+
+	// Targets are scanned by a pool of workers fed from a queue. A zone's
+	// targets are queued as soon as that zone has been enumerated, so they are
+	// scanned while later zones are still being enumerated. Enumeration of a
+	// zone always finishes before any of its targets is scanned, so scan
+	// traffic cannot disturb that zone's own enumeration.
+	sctx, stopScans := context.WithCancel(ctx)
+	defer stopScans()
+	queue := newTargetQueue()
+	defer context.AfterFunc(sctx, queue.abort)()
+	scanner := &targetScan{r: r, ctx: sctx, hc: hc, client: client, work: work, ipc: ipc}
+	var (
+		mu       sync.Mutex
+		outcomes []outcome
+		wg       sync.WaitGroup
+	)
+	for w := 0; w < max(1, cfg.Concurrency); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				j, ok := queue.pop()
+				if !ok {
+					return
+				}
+				o := scanner.scan(j)
+				mu.Lock()
+				outcomes = append(outcomes, o)
+				mu.Unlock()
+			}
+		}()
+	}
+	// fail stops the scans already running and reports an enumeration error.
+	fail := func(err error) (*model.Output, error) {
+		stopScans()
+		wg.Wait()
+		return nil, err
+	}
+	// release queues a zone's targets, leaving out those an earlier zone
+	// already found. Targets stay in zone order, sorted within each zone.
+	seen := map[string]bool{}
+	var held []job // with EnumerateFirst: everything, queued after the last zone
+	release := func(zone string, found []string, more bool) {
+		var fresh []job
+		for _, t := range found {
+			if !seen[t] {
+				seen[t] = true
+				fresh = append(fresh, job{target: t, zone: zone})
+			}
+		}
+		r.emit(Event{ZoneReady: true, Zone: zone, ZoneTargets: len(fresh), Zones: len(domains)})
+		if cfg.EnumerateFirst && more {
+			held = append(held, fresh...)
+			return
+		}
+		fresh = append(held, fresh...)
+		held = nil
+		if len(fresh) > 0 && scanner.known.Load() == 0 {
+			r.info("Testing connectivity...")
+		}
+		known := int(scanner.known.Add(int32(len(fresh))))
+		r.emit(Event{Queued: known, Enumerating: more})
+		queue.push(fresh)
+	}
+
+	for i, root := range domains {
 		set := map[string]bool{root: true}
 
 		r.info("Running passive enumeration for %s...", root)
 		subs, err := enum.Subfinder(ctx, r.Exec, work, root)
 		if err != nil {
-			return nil, fmt.Errorf("subfinder failed for %s", root)
+			return fail(fmt.Errorf("subfinder failed for %s", root))
 		}
 		r.info("Passive enumeration found %d target(s) for %s.", len(subs), root)
 		addAll(set, subs)
@@ -163,7 +247,7 @@ func (r *Runner) Run(ctx context.Context) (*model.Output, error) {
 			r.info("Running active DNS enumeration for %s...", root)
 			found, err := enum.Dnsx(ctx, r.Exec, cfg, work, root)
 			if err != nil {
-				return nil, fmt.Errorf("dnsx failed for %s", root)
+				return fail(fmt.Errorf("dnsx failed for %s", root))
 			}
 			r.info("Active DNS enumeration found %d target(s) for %s.", len(found), root)
 			addAll(set, found)
@@ -179,52 +263,21 @@ func (r *Runner) Run(ctx context.Context) (*model.Output, error) {
 			addAll(set, found)
 		}
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return fail(err)
 		}
 		r.info("Found %d unique targets for %s.", len(set), root)
-		addAll(all, keys(set))
+		release(root, keys(set), i < len(domains)-1)
 	}
-
-	targets := keys(all)
-	if len(targets) == 0 {
-		return nil, errors.New("no targets found")
+	if len(seen) == 0 {
+		return fail(errors.New("no targets found"))
 	}
-	r.info("Found %d unique targets.", len(targets))
-	r.info("Testing connectivity...")
-
-	hc := &hints.Collector{}
-	// Redirects that leave the scanned zones are recorded, never followed: the
-	// answer from another site is not evidence about the target, and requesting
-	// it would take the scan out of scope (or into the operator's own network).
-	client := httpev.ScopedClient(time.Duration(cfg.HTTPTimeout)*time.Second, domains)
-	// Each worker scans one target at a time; outcomes keep the target order.
-	scanner := &targetScan{r: r, ctx: ctx, hc: hc, client: client, work: work, ipc: ipc, total: len(targets)}
-	outcomes := make([]outcome, len(targets))
-	jobs := make(chan int)
-	var wg sync.WaitGroup
-	for w := 0; w < max(1, cfg.Concurrency); w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := range jobs {
-				outcomes[i] = scanner.scan(targets[i])
-			}
-		}()
-	}
-feed:
-	for i := range targets {
-		select {
-		case jobs <- i:
-		case <-ctx.Done():
-			break feed
-		}
-	}
-	close(jobs)
+	r.info("Found %d unique targets.", len(seen))
+	queue.close()
 	wg.Wait()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	results := make([]model.TargetResult, 0, len(targets))
+	results := make([]model.TargetResult, 0, len(outcomes))
 	excluded := 0 // targets left out by ConnectedOnly
 	var httpURLs []string
 	for _, o := range outcomes {
@@ -287,20 +340,78 @@ type targetScan struct {
 	client  *http.Client
 	work    string
 	ipc     *ipinfo.Client
-	total   int
+	known   atomic.Int32 // targets queued so far; grows while zones are enumerated
 	started atomic.Int32
+}
+
+// targetQueue hands targets to the scan workers. It is unbounded, so queuing a
+// zone's targets never holds up the enumeration of the next zone.
+type targetQueue struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	items  []job
+	closed bool
+}
+
+// job is one target to scan and the zone whose enumeration produced it.
+type job struct{ target, zone string }
+
+func newTargetQueue() *targetQueue {
+	q := &targetQueue{}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+// push adds targets to the end of the queue.
+func (q *targetQueue) push(targets []job) {
+	q.mu.Lock()
+	if !q.closed {
+		q.items = append(q.items, targets...)
+	}
+	q.mu.Unlock()
+	q.cond.Broadcast()
+}
+
+// close marks the end of the targets; workers drain what is queued, then stop.
+func (q *targetQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+	q.cond.Broadcast()
+}
+
+// abort drops what is queued and stops the workers after their current target.
+func (q *targetQueue) abort() {
+	q.mu.Lock()
+	q.closed, q.items = true, nil
+	q.mu.Unlock()
+	q.cond.Broadcast()
+}
+
+// pop waits for the next target; ok is false when there will be no more.
+func (q *targetQueue) pop() (next job, ok bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for len(q.items) == 0 && !q.closed {
+		q.cond.Wait()
+	}
+	if len(q.items) == 0 {
+		return job{}, false
+	}
+	next, q.items = q.items[0], q.items[1:]
+	return next, true
 }
 
 // scan runs every per-target stage for one hostname. It is safe to call from
 // several goroutines.
-func (s *targetScan) scan(target string) (o outcome) {
-	r, ctx, cfg, hc := s.r, s.ctx, &s.r.Cfg, s.hc
+func (s *targetScan) scan(j job) (o outcome) {
+	r, ctx, cfg, hc, target := s.r, s.ctx, &s.r.Cfg, s.hc, j.target
 	if ctx.Err() != nil {
 		return o
 	}
-	n := int(s.started.Add(1))
-	r.emit(Event{Level: Info, Msg: fmt.Sprintf("[%d/%d] Testing %s", n, s.total, target), Index: n, Total: s.total, Target: target})
-	defer func() { r.emit(Event{Target: target, Finished: true}) }()
+	n, total := int(s.started.Add(1)), int(s.known.Load())
+	r.emit(Event{Level: Info, Msg: fmt.Sprintf("[%d/%d] Testing %s", n, total, target), Index: n, Total: total, Target: target, Zone: j.zone})
+	defer func() { r.emit(Event{Target: target, Zone: j.zone, Finished: true}) }()
 
 	r.stage(target, Stages[0], model.TargetResult{Target: target})
 	resolve := r.Resolve

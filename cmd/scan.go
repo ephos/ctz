@@ -82,6 +82,7 @@ func addScanFlags(c *cobra.Command, cfg *config.Config) {
 	f.IntVar(&cfg.ZapTimeoutMinutes, "zap-timeout-minutes", cfg.ZapTimeoutMinutes, "max minutes per ZAP baseline scan; implies --zap")
 	f.IntVar(&cfg.ZapMaxEndpoints, "zap-max-endpoints", cfg.ZapMaxEndpoints, "max endpoints to scan with ZAP; implies --zap")
 	f.IntVar(&cfg.Concurrency, "concurrency", 1, "number of targets to scan at the same time (1-32)")
+	f.BoolVar(&cfg.EnumerateFirst, "enumerate-first", false, "enumerate every zone before scanning any target (default: scan a zone's targets as soon as it is enumerated)")
 	f.Float64Var(&cfg.RateDelay, "rate-delay", 0, "delay in seconds between optional evidence requests")
 	f.StringVarP(&cfg.Ports, "ports", "p", cfg.Ports, "comma-separated ports to test")
 	f.BoolVar(&cfg.OutJSON, "outjson", false, "save JSON output to connectivity-results.json (-oj)")

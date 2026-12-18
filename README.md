@@ -48,6 +48,13 @@ ctz -d example.com -p 22,80,443 -oj -od ./results
 
 Differences from the script:
 
+- With several zones (`--domains-file`), a zone's targets are scanned as soon as
+  that zone has been enumerated, while later zones are still being enumerated.
+  A zone's own enumeration always finishes before any of its targets is
+  scanned. `--enumerate-first` restores the script's order: enumerate every
+  zone, then scan. With a single zone there is no difference. If enumeration
+  of a later zone fails, the run stops as before, but scans of earlier zones
+  have already sent traffic by then.
 - `--concurrency N` scans up to N targets at the same time (1 to 32). The
   default is 1, like the script; the TUI defaults to 4. `--rate-delay` still
   applies within each target.
@@ -198,6 +205,7 @@ Defaults:
 | Service versions, HTTP evidence, Save JSON | on |
 | Connected targets only | off |
 | Concurrency | 4 |
+| Enumerate all zones first | off |
 | WAF detection | on if `wafw00f` is installed |
 | Registration (RDAP/whois) | on if `whois` is installed |
 | DNS wordlist | `default` (embedded list, enables `dnsx` brute-force) if `dnsx` is installed, else empty |
@@ -214,7 +222,14 @@ The progress bar moves as targets finish, with the elapsed time and, once the
 first target is done, an estimate of the time left. The terminal's window title
 shows the count (`ctz 12/40`), so a long scan can be watched from another tab.
 With a concurrency above 1, each target in progress is listed with its current
-step. `tab` reviews finished targets; `esc` cancels.
+step. While later zones are still being enumerated the target count is shown
+as a lower bound (`3/12+`) and no time estimate is given.
+
+With more than one zone there are two bars. **Overall** covers the whole run
+and gives each zone an equal share, so its scale is fixed from the start even
+though a zone's target count is unknown until it has been enumerated. **Zone**
+shows the targets finished in the zone being scanned now. With one zone there
+is a single bar. `tab` reviews finished targets; `esc` cancels.
 
 ### Results
 

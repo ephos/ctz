@@ -206,6 +206,7 @@ func newFormFor(lookPath func(string) (string, error), getenv func(string) strin
 		impliesToggle("OWASP ZAP baseline", textField("ZAP max endpoints", "editing this turns ZAP on", "", strconv.Itoa(d.ZapMaxEndpoints), intSet("ZAP max endpoints", func(c *config.Config, n int) { c.ZapMaxEndpoints = n })))[0],
 		textField("HTTP timeout (s)", "", "", strconv.Itoa(d.HTTPTimeout), intSet("HTTP timeout", func(c *config.Config, n int) { c.HTTPTimeout = n })),
 		textField("Concurrency", "targets scanned at the same time, 1-32", "", strconv.Itoa(tuiConcurrency), intSet("Concurrency", func(c *config.Config, n int) { c.Concurrency = n })),
+		outputToggle(toggleField("Enumerate all zones first", "off: scan each zone's targets as soon as that zone is enumerated", false, func(c *config.Config, on bool) { c.EnumerateFirst = on })),
 		textField("Rate delay (s)", "between evidence requests", "", "0", func(c *config.Config, v string) error {
 			f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
 			if err != nil {

@@ -8,9 +8,12 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"ctz/internal/config"
 	"ctz/internal/execx"
@@ -361,5 +364,197 @@ func TestRunConcurrentTargets(t *testing.T) {
 	os.WriteFile(bad, []byte(`{"hello": 1}`), 0o600)
 	if _, err := report.Load(bad); err == nil {
 		t.Error("Load accepted a file that is not a ctz result")
+	}
+}
+
+// zoneExec fakes the tools for two zones. Zones are enumerated in name order,
+// so a.one.test comes first and one.test second. onSubfinder
+// runs before subfinder answers for a zone; calls records every command.
+func zoneExec(calls *[]string, mu *sync.Mutex, onSubfinder func(root string) int) execx.Runner {
+	return func(ctx context.Context, name string, args ...string) (execx.Result, error) {
+		arg := func(f string) string {
+			for i, a := range args {
+				if a == f && i+1 < len(args) {
+					return args[i+1]
+				}
+			}
+			return ""
+		}
+		switch name {
+		case "subfinder":
+			root := arg("-d")
+			code := onSubfinder(root)
+			mu.Lock()
+			*calls = append(*calls, "subfinder "+root)
+			mu.Unlock()
+			found := map[string]string{"one.test": "a.one.test\n", "a.one.test": "b.a.one.test\n"}[root]
+			return execx.Result{ExitCode: code}, os.WriteFile(arg("-o"), []byte(found), 0o600)
+		case "nmap":
+			mu.Lock()
+			*calls = append(*calls, "nmap "+args[len(args)-1])
+			mu.Unlock()
+			xml := `<nmaprun><host><ports><port protocol="tcp" portid="22"><state state="open"/></port></ports></host></nmaprun>`
+			return execx.Result{}, os.WriteFile(arg("-oX"), []byte(xml), 0o600)
+		}
+		return execx.Result{}, fmt.Errorf("unexpected command %s", name)
+	}
+}
+
+func zoneConfig(t *testing.T) config.Config {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "zones.txt")
+	if err := os.WriteFile(file, []byte("one.test\na.one.test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.DomainsFile, cfg.Ports = file, "22"
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func TestZoneTargetsAreScannedWhileLaterZonesEnumerate(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		calls    []string
+		queued   []Event
+		ready    []Event
+		zoneOf   = map[string]string{}
+		done     = map[string]int{}
+		firstOne = make(chan struct{}) // closed when a target of the first zone has finished
+		once     sync.Once
+		waited   bool
+	)
+	// Enumeration of the second zone does not return until a target from the
+	// first zone has been scanned. That can only happen if scans start early.
+	exec := zoneExec(&calls, &mu, func(root string) int {
+		if root == "one.test" { // the second zone
+			select {
+			case <-firstOne:
+				waited = true
+			case <-time.After(5 * time.Second):
+			}
+		}
+		return 0
+	})
+	r := &Runner{Cfg: zoneConfig(t), Exec: exec,
+		Resolve: func(context.Context, string) string { return "192.0.2.1" },
+		Emit: func(e Event) {
+			switch {
+			case e.ZoneReady:
+				ready = append(ready, e)
+			case e.Queued > 0:
+				queued = append(queued, e)
+			case e.Done != nil:
+				done[e.Target]++
+			case e.Finished:
+				zoneOf[e.Target] = e.Zone
+				once.Do(func() { close(firstOne) })
+			}
+		}}
+	out, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !waited {
+		t.Fatal("no target of the first zone was scanned while the second zone was being enumerated")
+	}
+	// a.one.test is the first zone's root and is found again by the second
+	// zone: it must be scanned once.
+	want := []string{"a.one.test", "b.a.one.test", "one.test"}
+	if len(out.Results) != len(want) {
+		t.Fatalf("results = %d, want %d", len(out.Results), len(want))
+	}
+	for i, w := range want {
+		if out.Results[i].Target != w || done[w] != 1 {
+			t.Errorf("target %d = %s (scanned %d times), want %s once", i, out.Results[i].Target, done[w], w)
+		}
+	}
+	if len(queued) != 2 || queued[0].Queued != 2 || !queued[0].Enumerating || queued[1].Queued != 3 || queued[1].Enumerating {
+		t.Errorf("queued events = %+v", queued)
+	}
+	if len(out.Domains) != 2 {
+		t.Errorf("domains = %v", out.Domains)
+	}
+	// Each zone reports its own size once, leaving out what an earlier zone
+	// found, and every target is tagged with the zone that produced it.
+	if len(ready) != 2 || ready[0].Zone != "a.one.test" || ready[0].ZoneTargets != 2 || ready[0].Zones != 2 ||
+		ready[1].Zone != "one.test" || ready[1].ZoneTargets != 1 {
+		t.Errorf("zone events = %+v", ready)
+	}
+	if zoneOf["a.one.test"] != "a.one.test" || zoneOf["b.a.one.test"] != "a.one.test" || zoneOf["one.test"] != "one.test" {
+		t.Errorf("target zones = %v", zoneOf)
+	}
+}
+
+func TestEnumerateFirstHoldsScansUntilEveryZoneIsDone(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		calls  []string
+		queued []Event
+	)
+	cfg := zoneConfig(t)
+	cfg.EnumerateFirst = true
+	exec := zoneExec(&calls, &mu, func(root string) int {
+		if root == "one.test" { // the second zone
+			time.Sleep(150 * time.Millisecond) // time for an early scan to show up, if one were started
+		}
+		return 0
+	})
+	r := &Runner{Cfg: cfg, Exec: exec,
+		Resolve: func(context.Context, string) string { return "192.0.2.1" },
+		Emit: func(e Event) {
+			if e.Queued > 0 {
+				queued = append(queued, e)
+			}
+		}}
+	out, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Results) != 3 {
+		t.Fatalf("results = %d", len(out.Results))
+	}
+	lastEnum, firstScan := -1, -1
+	for i, c := range calls {
+		if strings.HasPrefix(c, "subfinder") {
+			lastEnum = i
+		} else if firstScan < 0 {
+			firstScan = i
+		}
+	}
+	if firstScan < lastEnum {
+		t.Errorf("a scan ran before enumeration finished: %v", calls)
+	}
+	if len(queued) != 1 || queued[0].Queued != 3 || queued[0].Enumerating {
+		t.Errorf("queued events = %+v", queued)
+	}
+}
+
+func TestEnumerationFailureStopsRunningScans(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		calls []string
+	)
+	exec := zoneExec(&calls, &mu, func(root string) int {
+		if root == "one.test" { // the second zone
+			return 1 // subfinder fails for the second zone
+		}
+		return 0
+	})
+	r := &Runner{Cfg: zoneConfig(t), Exec: exec, Resolve: func(context.Context, string) string { return "192.0.2.1" }}
+	finished := make(chan error, 1)
+	go func() {
+		_, err := r.Run(context.Background())
+		finished <- err
+	}()
+	select {
+	case err := <-finished:
+		if err == nil || !strings.Contains(err.Error(), "subfinder failed for one.test") {
+			t.Errorf("err = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after an enumeration failure")
 	}
 }

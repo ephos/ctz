@@ -60,16 +60,25 @@ type Model struct {
 	log      []string
 	index    int
 	total    int
-	finished int                  // targets whose scan has ended
-	started  time.Time            // when the scan was started
-	firstAt  time.Time            // when the first target started; zero until then
-	took     time.Duration        // how long the last finished scan ran
-	now      func() time.Time     // clock; replaced in tests
-	active   []string             // targets being scanned now, oldest first
-	stages   map[string]stageInfo // progress of each active target
-	events   chan tea.Msg
-	cancel   context.CancelFunc
-	startMsg string
+	finished int // targets whose scan has ended
+	// enumerating is true while later zones may still add targets, so total
+	// is a lower bound.
+	enumerating bool
+	// Per-zone progress, for the overall bar and the current-zone bar.
+	overall   progress.Model
+	zones     int                  // how many zones the scan covers; 0 until known
+	zoneOrder []string             // zones whose enumeration has finished, in order
+	zoneTotal map[string]int       // targets each of those zones added
+	zoneDone  map[string]int       // and how many of them have finished
+	started   time.Time            // when the scan was started
+	firstAt   time.Time            // when the first target started; zero until then
+	took      time.Duration        // how long the last finished scan ran
+	now       func() time.Time     // clock; replaced in tests
+	active    []string             // targets being scanned now, oldest first
+	stages    map[string]stageInfo // progress of each active target
+	events    chan tea.Msg
+	cancel    context.CancelFunc
+	startMsg  string
 
 	// results
 	out    *model.Output
@@ -122,8 +131,9 @@ func newModel(storePath string) Model {
 	store, storeErr := verify.OpenStore(storePath)
 	m := Model{
 		form: newForm(), spin: sp, bar: progress.New(progress.WithDefaultGradient()),
-		detail: viewport.New(60, 20), width: 100, height: 30, search: search, store: store,
-		now: time.Now,
+		overall: progress.New(progress.WithDefaultGradient()),
+		detail:  viewport.New(60, 20), width: 100, height: 30, search: search, store: store,
+		now: time.Now, zoneTotal: map[string]int{}, zoneDone: map[string]int{},
 	}
 	if storeErr != nil {
 		m.form.err = "sign-offs not loaded from " + storePath + ": " + storeErr.Error()
@@ -168,9 +178,10 @@ func (m Model) startScan(cfg config.Config) (Model, tea.Cmd) {
 	m.cfg = cfg
 	m.phase = phaseRunning
 	m.log, m.index, m.total, m.finished, m.status = nil, 0, 0, 0, ""
-	m.active, m.stages = nil, map[string]stageInfo{}
+	m.active, m.stages, m.enumerating = nil, map[string]stageInfo{}, true
 	m.started, m.firstAt, m.took = m.now(), time.Time{}, 0
-	barReset := m.bar.SetPercent(0)
+	m.zones, m.zoneOrder, m.zoneTotal, m.zoneDone = 0, nil, map[string]int{}, map[string]int{}
+	barReset := tea.Batch(m.bar.SetPercent(0), m.overall.SetPercent(0))
 	m.out, m.raw, m.browse, m.live = nil, nil, false, false
 	m.view, m.cursor, m.picker, m.searching = nil, 0, nil, false
 	m.events = make(chan tea.Msg, 256)
@@ -198,6 +209,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 		m.form.height = msg.Height
 		m.bar.Width = max(10, min(60, msg.Width-10))
+		m.overall.Width = m.bar.Width
 		m.resizeDetail()
 		m.refreshDetail()
 		return m, nil
@@ -281,9 +293,12 @@ func (m Model) updateRunning(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.spin, c = m.spin.Update(msg)
 		return m, c
 	case progress.FrameMsg: // one step of the bar's animation
-		pm, c := m.bar.Update(msg)
+		// Each bar acts only on its own frames.
+		pm, c1 := m.bar.Update(msg)
 		m.bar = pm.(progress.Model)
-		return m, c
+		pm, c2 := m.overall.Update(msg)
+		m.overall = pm.(progress.Model)
+		return m, tea.Batch(c1, c2)
 	case tea.KeyMsg:
 		if m.browse {
 			switch msg.String() {
@@ -336,17 +351,34 @@ func (m Model) updateRunning(msg tea.Msg) (tea.Model, tea.Cmd) {
 					break
 				}
 			}
-			// Glide the bar to the new position and show progress in the
+			if msg.Zone != "" {
+				m.zoneDone[msg.Zone]++
+			}
+			// Glide the bars to their new positions and show progress in the
 			// terminal's title, so it can be watched from another tab.
-			return m, tea.Batch(waitForEvent(m.events),
-				m.bar.SetPercent(float64(m.finished)/float64(max(1, m.total))),
+			return m, tea.Batch(waitForEvent(m.events), m.setBars(),
 				tea.SetWindowTitle(fmt.Sprintf("ctz %d/%d", m.finished, m.total)))
+		}
+		if msg.Zones > 0 && !msg.ZoneReady { // sent first: how many zones the run covers
+			m.zones = msg.Zones
+			return m, waitForEvent(m.events)
+		}
+		if msg.ZoneReady { // a zone's enumeration ended; its size is now known
+			if _, known := m.zoneTotal[msg.Zone]; !known {
+				m.zoneOrder = append(m.zoneOrder, msg.Zone)
+			}
+			m.zones, m.zoneTotal[msg.Zone] = msg.Zones, msg.ZoneTargets
+			return m, tea.Batch(waitForEvent(m.events), m.setBars())
+		}
+		if msg.Queued > 0 { // a zone's targets were released for scanning
+			m.total, m.enumerating = max(m.total, msg.Queued), msg.Enumerating
+			return m, tea.Batch(waitForEvent(m.events), m.setBars())
 		}
 		if msg.Total > 0 {
 			if m.firstAt.IsZero() {
 				m.firstAt = m.now()
 			}
-			m.index, m.total = max(m.index, msg.Index), msg.Total
+			m.index, m.total = max(m.index, msg.Index), max(m.total, msg.Total)
 			m.active = append(m.active, msg.Target)
 			m.stages[msg.Target] = stageInfo{}
 		}
@@ -606,21 +638,46 @@ func (m Model) viewRunning(title string) string {
 	b.WriteString(title + "\n\n")
 	status := "Enumerating targets…"
 	if m.total > 0 {
+		total := fmt.Sprint(m.total)
+		if m.enumerating {
+			total += "+" // later zones may add more
+		}
 		switch len(m.active) {
 		case 0:
-			status = fmt.Sprintf("Finishing up (%d/%d targets done)", m.finished, m.total)
+			status = fmt.Sprintf("Finishing up (%d/%s targets done)", m.finished, total)
+			if m.enumerating {
+				status = fmt.Sprintf("Enumerating the next zone (%d/%s targets done)", m.finished, total)
+			}
 		case 1:
-			status = fmt.Sprintf("Testing %s (%d/%d done)", m.active[0], m.finished, m.total)
+			status = fmt.Sprintf("Testing %s (%d/%s done)", m.active[0], m.finished, total)
 		default:
-			status = fmt.Sprintf("Testing %d targets at once (%d/%d done)", len(m.active), m.finished, m.total)
+			status = fmt.Sprintf("Testing %d targets at once (%d/%s done)", len(m.active), m.finished, total)
 		}
 	}
 	if m.out != nil && len(m.out.Results) > 0 {
 		status += "  " + styleAccent.Render(fmt.Sprintf("· press tab to review %d finished", len(m.out.Results)))
 	}
 	b.WriteString(m.spin.View() + " " + status + styleSubtle.Render("  "+m.timing()) + "\n\n")
-	b.WriteString(m.bar.View() + "\n\n") // animated; its target is set as targets finish
+	// The bars are animated; their targets are set as targets finish.
 	room := max(3, m.height-9)
+	if m.zones > 1 {
+		zone, done, total := m.currentZone()
+		detail := fmt.Sprintf("%d/%d targets", done, total)
+		switch {
+		case zone == "" && len(m.zoneOrder) == 0:
+			zone, detail = "first zone", "enumerating"
+		case zone == "" && m.enumerating:
+			zone, detail = "next zone", "enumerating"
+		case zone == "":
+			zone, detail = "all zones", "done"
+		}
+		label := func(s string) string { return styleSubtle.Render(fmt.Sprintf("%-8s", s)) }
+		b.WriteString(xansi.Truncate(label("Overall")+m.overall.View()+styleSubtle.Render(fmt.Sprintf("  %d of %d zones done", m.zonesDone(), m.zones)), max(20, m.width-1), "…") + "\n")
+		b.WriteString(xansi.Truncate(label("Zone")+m.bar.View()+styleSubtle.Render("  "+zone+" · "+detail), max(20, m.width-1), "…") + "\n\n")
+		room-- // the second bar takes a row
+	} else {
+		b.WriteString(m.bar.View() + "\n\n")
+	}
 	lines := m.log
 	if len(lines) > room {
 		lines = lines[len(lines)-room:]
@@ -642,6 +699,60 @@ func (m Model) viewRunning(title string) string {
 	return b.String()
 }
 
+// zoneFraction is how far one enumerated zone has got, from 0 to 1. A zone
+// that added no targets of its own is complete.
+func (m Model) zoneFraction(zone string) float64 {
+	total := m.zoneTotal[zone]
+	if total == 0 {
+		return 1
+	}
+	return min(1, float64(m.zoneDone[zone])/float64(total))
+}
+
+// zonesDone counts the zones whose targets have all finished.
+func (m Model) zonesDone() int {
+	n := 0
+	for _, z := range m.zoneOrder {
+		if m.zoneFraction(z) >= 1 {
+			n++
+		}
+	}
+	return n
+}
+
+// currentZone is the earliest zone that still has targets to finish, with its
+// counts; zone is "" when every enumerated zone is done.
+func (m Model) currentZone() (zone string, done, total int) {
+	for _, z := range m.zoneOrder {
+		if m.zoneFraction(z) < 1 {
+			return z, m.zoneDone[z], m.zoneTotal[z]
+		}
+	}
+	return "", 0, 0
+}
+
+// setBars moves both bars to where the scan is now. Overall progress gives
+// every zone an equal share, so its scale is fixed from the start even though
+// the number of targets is not known until each zone has been enumerated; a
+// zone not yet enumerated counts as not started. With a single zone, or when
+// zone details are not available, the one bar shows targets finished.
+func (m *Model) setBars() tea.Cmd {
+	if m.zones <= 1 {
+		return m.bar.SetPercent(float64(m.finished) / float64(max(1, m.total)))
+	}
+	sum := 0.0
+	for _, z := range m.zoneOrder {
+		sum += m.zoneFraction(z)
+	}
+	cur := 0.0
+	if zone, _, _ := m.currentZone(); zone != "" {
+		cur = m.zoneFraction(zone)
+	} else if !m.enumerating {
+		cur = 1
+	}
+	return tea.Batch(m.overall.SetPercent(sum/float64(m.zones)), m.bar.SetPercent(cur))
+}
+
 // clock formats a duration as 45s, 3m05s or 1h02m.
 func clock(d time.Duration) string {
 	d = d.Round(time.Second)
@@ -660,6 +771,9 @@ func clock(d time.Duration) string {
 func (m Model) timing() string {
 	now := m.now()
 	out := "elapsed " + clock(now.Sub(m.started))
+	if m.enumerating && m.total > 0 {
+		return out + " · more targets may be added" // no honest estimate yet
+	}
 	if m.finished == 0 || m.finished >= m.total || m.firstAt.IsZero() {
 		return out
 	}
@@ -687,6 +801,9 @@ func clipLines(lines []string, width int) string {
 // target in progress followed by what has been learned about it so far.
 func (m Model) renderProgress(width, height int) string {
 	if len(m.active) == 0 {
+		if m.total > 0 && m.enumerating {
+			return styleSubtle.Render("Waiting for the next zone to finish enumerating…")
+		}
 		if m.total > 0 {
 			return styleSubtle.Render("Running the checks that cover all targets…")
 		}
