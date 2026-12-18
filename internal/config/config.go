@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -18,7 +19,9 @@ const (
 	DefaultZapImage         = "ghcr.io/zaproxy/zaproxy:stable"
 	DefaultVhostScheme      = "https"
 	// DefaultWordlist is the --wordlist value that selects the embedded DNS wordlist.
-	DefaultWordlist          = "default"
+	DefaultWordlist = "default"
+	// OptimizelyTemplates is the --nuclei-templates value that selects the embedded Optimizely templates.
+	OptimizelyTemplates      = "optimizely"
 	DefaultHTTPTimeout       = 10
 	DefaultZapSpiderMinutes  = 1
 	DefaultZapTimeoutMinutes = 5
@@ -51,10 +54,13 @@ type Config struct {
 
 	HTTPEvidence bool
 	HTTPTimeout  int
+	Node2Shell   bool // needs HTTPEvidence; see ApplyImplied
+	NemesIIS     bool // needs HTTPEvidence; see ApplyImplied
 
 	Nuclei           bool
 	NucleiSeverities string
 	NucleiTemplates  string
+	NucleiHeadless   bool // needs Nuclei; see ApplyImplied
 
 	Zap               bool
 	ZapImage          string
@@ -81,6 +87,16 @@ func Default() Config {
 		ZapTimeoutMinutes: DefaultZapTimeoutMinutes,
 		ZapMaxEndpoints:   DefaultZapMaxEndpoints,
 		Ports:             DefaultPorts,
+	}
+}
+
+// ApplyImplied turns on the features that enabled options depend on.
+func (c *Config) ApplyImplied() {
+	if c.Node2Shell || c.NemesIIS {
+		c.HTTPEvidence = true
+	}
+	if c.NucleiHeadless {
+		c.Nuclei = true
 	}
 }
 
@@ -190,6 +206,9 @@ func (c *Config) RequiredCommands() []string {
 	if c.Nuclei {
 		cmds = append(cmds, "nuclei")
 	}
+	if c.NucleiHeadless {
+		cmds = append(cmds, "chromium")
+	}
 	if c.Zap {
 		cmds = append(cmds, "docker")
 	}
@@ -213,7 +232,40 @@ var allDependencies = []struct{ name, feature string }{
 	{"wafw00f", "--waf"},
 	{"whois", "--whois"},
 	{"nuclei", "--nuclei"},
+	{"chromium", "--nuclei-headless"},
 	{"docker", "--zap"},
+}
+
+// browserCandidates lists the commands and well-known paths that provide a
+// Chrome or Chromium for headless nuclei, including nuclei's own download.
+func browserCandidates() []string {
+	c := []string{
+		"chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome",
+		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+		"/Applications/Chromium.app/Contents/MacOS/Chromium",
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		for _, p := range []string{
+			"chrome", "Chromium.app/Contents/MacOS/Chromium",
+			"chrome-mac/Chromium.app/Contents/MacOS/Chromium", "chrome-linux/chrome",
+		} {
+			found, _ := filepath.Glob(filepath.Join(home, ".cache/rod/browser/chromium-*", p))
+			c = append(c, found...)
+		}
+	}
+	return c
+}
+
+func lookDependency(name string, lookPath func(string) (string, error)) (path string, err error) {
+	if name != "chromium" {
+		return lookPath(name)
+	}
+	for _, c := range browserCandidates() {
+		if path, err = lookPath(c); err == nil {
+			return path, nil
+		}
+	}
+	return "", err
 }
 
 // DependencyReport lists every external tool with its availability and
@@ -225,7 +277,7 @@ func (c *Config) DependencyReport(lookPath func(string) (string, error)) []Depen
 	}
 	report := make([]Dependency, 0, len(allDependencies))
 	for _, d := range allDependencies {
-		path, err := lookPath(d.name)
+		path, err := lookDependency(d.name, lookPath)
 		report = append(report, Dependency{
 			Name: d.name, Feature: d.feature, Path: path, Found: err == nil, Required: required[d.name],
 		})

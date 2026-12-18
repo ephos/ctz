@@ -3,6 +3,7 @@ package nuclei
 
 import (
 	"context"
+	"embed"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -15,6 +16,33 @@ import (
 	"ctz/internal/execx"
 	"ctz/internal/model"
 )
+
+//go:embed templates/optimizely/*.yaml
+var bundled embed.FS
+
+// writeBundled extracts the embedded Optimizely templates below dir and
+// returns the directory holding them.
+func writeBundled(dir string) (string, error) {
+	const src = "templates/optimizely"
+	dst := filepath.Join(dir, "nuclei-templates")
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		return "", err
+	}
+	entries, err := bundled.ReadDir(src)
+	if err != nil {
+		return "", err
+	}
+	for _, e := range entries {
+		b, err := bundled.ReadFile(src + "/" + e.Name())
+		if err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(filepath.Join(dst, e.Name()), b, 0o600); err != nil {
+			return "", err
+		}
+	}
+	return dst, nil
+}
 
 func first(m map[string]any, keys ...string) any {
 	for _, k := range keys {
@@ -105,14 +133,25 @@ func Run(ctx context.Context, run execx.Runner, cfg *config.Config, tmpDir strin
 		return res
 	}
 	args := []string{"-list", targets, "-jsonl", "-severity", cfg.NucleiSeverities, "-silent", "-o", out}
-	if cfg.NucleiTemplates != "" {
-		args = append(args, "-t", cfg.NucleiTemplates)
+	if cfg.NucleiHeadless {
+		args = append(args, "-headless")
+	}
+	if templates := cfg.NucleiTemplates; templates != "" {
+		if templates == config.OptimizelyTemplates {
+			dir, err := writeBundled(tmpDir)
+			if err != nil {
+				res.Errors = append(res.Errors, "nuclei failed to start: "+err.Error())
+				return res
+			}
+			templates = dir
+		}
+		args = append(args, "-t", templates)
 	}
 	logf("Running nuclei against %d endpoint(s)", len(urls))
 
-	timeout := len(urls) * 45
-	if timeout < 120 {
-		timeout = 120
+	timeout := max(120, len(urls)*45)
+	if cfg.NucleiHeadless {
+		timeout = max(300, len(urls)*120)
 	}
 	cctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 	defer cancel()

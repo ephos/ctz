@@ -101,8 +101,33 @@ func (c *Collector) TLS(target string, certs []model.TLSCertificate) {
 	}
 }
 
-// HTTP adds PHP CVE and security-header hints for one endpoint.
+// HTTP adds NemesIIS, Node2Shell, PHP CVE and security-header hints for one endpoint.
 func (c *Collector) HTTP(ep model.HTTPEndpoint) {
+	if n := ep.NemesIIS; n != nil {
+		what, sev := "", "high"
+		switch n.Assessment {
+		case "aspnet_framework_indicated":
+			what = "Classic ASP.NET (.NET Framework) detected"
+		case "iis_detected":
+			what = "Microsoft IIS detected"
+		case "http_sys_detected":
+			what, sev = "Windows HTTP.sys detected, which may front IIS", "medium"
+		}
+		if what != "" {
+			c.Add(model.Hint{
+				Target: ep.URL, Port: intp(ep.Port), SeverityHint: sev, Category: "NemesIIS Exposure",
+				Reason:     fmt.Sprintf("%s; verify the NemesIIS (%s) patch. Patch status is unknown.", what, n.CVE),
+				Validation: n.Validation, Evidence: n,
+			})
+		}
+	}
+	if n := ep.Node2Shell; n != nil && n.Assessment == "potentially_affected" {
+		c.Add(model.Hint{
+			Target: ep.URL, Port: intp(ep.Port), SeverityHint: "high", Category: "Node2Shell Exposure",
+			Reason:     fmt.Sprintf("Node.js version banner indicates potential %s exposure.", n.CVE),
+			Validation: n.Validation, Evidence: n,
+		})
+	}
 	for _, f := range ep.PHPCVEFindings {
 		c.Add(model.Hint{
 			Target: ep.URL, Port: intp(ep.Port), SeverityHint: "high", Category: "PHP CVE Exposure",
@@ -120,11 +145,24 @@ func (c *Collector) HTTP(ep model.HTTPEndpoint) {
 	}
 }
 
-// Nuclei adds hints for medium+ nuclei findings.
+// Optimizely template IDs: inventory findings say the product is in use,
+// indicator findings match the November 2026 supply-chain incident.
+var (
+	inventoryTemplates = map[string]bool{"optimizely-static": true, "optimizely-headless": true, "optimizely-self-hosted": true}
+	indicatorTemplates = map[string]bool{"optimizely-static-indicators": true, "optimizely-headless-indicators": true}
+)
+
+// Nuclei adds hints for medium+ nuclei findings, and for Optimizely inventory
+// (info) and indicator (always high) findings.
 func (c *Collector) Nuclei(findings []model.NucleiFinding) {
 	for _, f := range findings {
 		sev := strings.ToLower(fmt.Sprint(orEmpty(f.Severity)))
-		if sev != "medium" && sev != "high" && sev != "critical" {
+		id, _ := f.TemplateID.(string)
+		inventory := inventoryTemplates[id]
+		if indicatorTemplates[id] {
+			sev = "high"
+		}
+		if !inventory && sev != "medium" && sev != "high" && sev != "critical" {
 			continue
 		}
 		var port *int
@@ -136,12 +174,18 @@ func (c *Collector) Nuclei(findings []model.NucleiFinding) {
 		}
 		title := firstNonEmpty(f.Name, f.TemplateID, "Nuclei finding")
 		target := firstNonEmpty(f.MatchedAt, f.Host, "")
-		c.Add(model.Hint{
+		h := model.Hint{
 			Target: target, Port: port, SeverityHint: sev, Category: "nuclei",
 			Reason:     fmt.Sprintf("Nuclei reported %s finding '%s'. Treat this as a hypothesis requiring validation.", sev, title),
 			Validation: "Manually confirm exploitability, application context, and whether the finding is a false positive.",
 			Evidence:   map[string]any{"template_id": f.TemplateID, "matched_at": f.MatchedAt},
-		})
+		}
+		if inventory {
+			h.SeverityHint, h.Category = "info", "inventory"
+			h.Reason = "Current Optimizely use detected; inventory hypothesis requiring validation."
+			h.Validation = "Confirm current Optimizely deployment and ownership of any self-hosted script."
+		}
+		c.Add(h)
 	}
 }
 

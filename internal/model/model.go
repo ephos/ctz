@@ -169,6 +169,60 @@ type PHPFinding struct {
 	Recommendation  string  `json:"recommendation"`
 }
 
+// NodeEvidence is one banner that names Node.js or a Node.js framework.
+// Version is empty when the banner does not disclose one.
+type NodeEvidence struct {
+	Header          string  `json:"header"`
+	Value           string  `json:"value"`
+	DetectionMethod string  `json:"detection_method"`
+	Version         string  `json:"version"`
+	Assessment      string  `json:"assessment"`
+	FixedVersion    *string `json:"fixed_version"`
+	EndOfLife       bool    `json:"end_of_life"`
+}
+
+// MarshalJSON drops the version fields when no version was disclosed, as the
+// original script does.
+func (e NodeEvidence) MarshalJSON() ([]byte, error) {
+	if e.Version == "" {
+		return json.Marshal(struct {
+			Header     string `json:"header"`
+			Value      string `json:"value"`
+			Assessment string `json:"assessment"`
+		}{e.Header, e.Value, e.Assessment})
+	}
+	type plain NodeEvidence
+	return json.Marshal(plain(e))
+}
+
+// Node2Shell is the banner-based CVE-2026-111497 assessment of one endpoint.
+type Node2Shell struct {
+	Checked    bool           `json:"checked"`
+	CVE        string         `json:"cve,omitempty"`
+	Assessment string         `json:"assessment"`
+	Evidence   []NodeEvidence `json:"evidence"`
+	Validation string         `json:"validation,omitempty"`
+	Advisory   string         `json:"advisory,omitempty"`
+}
+
+// IISEvidence is one sign of IIS or ASP.NET.
+type IISEvidence struct {
+	Source     string `json:"source"`
+	Value      string `json:"value"`
+	Assessment string `json:"assessment"`
+}
+
+// NemesIIS is the passive CVE-2026-142748 inventory assessment of one endpoint.
+type NemesIIS struct {
+	Checked      bool          `json:"checked"`
+	CVE          string        `json:"cve,omitempty"`
+	Assessment   string        `json:"assessment"`
+	LegacyServer bool          `json:"legacy_server"`
+	Evidence     []IISEvidence `json:"evidence"`
+	Validation   string        `json:"validation,omitempty"`
+	Advisory     string        `json:"advisory,omitempty"`
+}
+
 // HTTPEndpoint is the evidence collected from one HTTP(S) endpoint.
 type HTTPEndpoint struct {
 	URL                    string                 `json:"url"`
@@ -184,6 +238,8 @@ type HTTPEndpoint struct {
 	SecurityHeaderFindings []HeaderFinding        `json:"security_header_findings"`
 	PHPCVEFindings         []PHPFinding           `json:"php_cve_findings"`
 	Error                  *string                `json:"error"`
+	Node2Shell             *Node2Shell            `json:"node2shell,omitempty"`
+	NemesIIS               *NemesIIS              `json:"nemesiis,omitempty"`
 }
 
 // HTTPResult is the per-target HTTP evidence container.
@@ -347,6 +403,7 @@ type ToolOptions struct {
 	HTTPTimeout      int     `json:"http_timeout"`
 	NucleiSeverities *string `json:"nuclei_severities"`
 	NucleiTemplates  *string `json:"nuclei_templates"`
+	NucleiHeadless   bool    `json:"nuclei_headless"`
 	ZapImage         *string `json:"zap_image"`
 	ZapSpiderMinutes *int    `json:"zap_spider_minutes"`
 	ZapTimeoutMin    *int    `json:"zap_timeout_minutes"`

@@ -181,6 +181,9 @@ func (r *Runner) Run(ctx context.Context) (*model.Output, error) {
 
 	hc := &hints.Collector{}
 	client := httpev.Client(time.Duration(cfg.HTTPTimeout) * time.Second)
+	if cfg.Node2Shell || cfg.NemesIIS { // headers from another site are not evidence about the target
+		client = httpev.ScopedClient(time.Duration(cfg.HTTPTimeout)*time.Second, domains)
+	}
 	results := make([]model.TargetResult, 0, len(targets))
 	var httpURLs []string
 
@@ -228,7 +231,7 @@ func (r *Runner) Run(ctx context.Context) (*model.Output, error) {
 			r.stage(target, Stages[4], part)
 			for _, c := range cands {
 				r.sleep(ctx)
-				ep := httpev.Fetch(ctx, client, c)
+				ep := httpev.Fetch(ctx, client, c, httpev.Checks{Node2Shell: cfg.Node2Shell, NemesIIS: cfg.NemesIIS})
 				hc.HTTP(ep)
 				httpRes.Endpoints = append(httpRes.Endpoints, ep)
 				part.HTTP = httpRes
@@ -292,12 +295,14 @@ func (r *Runner) Run(ctx context.Context) (*model.Output, error) {
 
 func toolMetadata(cfg *config.Config) model.ToolMetadata {
 	feat := model.NewOrdered[bool]()
+	feat.Set("node2shell", cfg.Node2Shell)
+	feat.Set("nemesiis", cfg.NemesIIS)
 	feat.Set("service_version", cfg.ServiceVersion)
 	feat.Set("nse", cfg.NSE)
 	feat.Set("http_evidence", cfg.HTTPEvidence)
 	feat.Set("nuclei", cfg.Nuclei)
 	feat.Set("zap", cfg.Zap)
-	opt := model.ToolOptions{HTTPTimeout: cfg.HTTPTimeout, NucleiTemplates: model.Str(cfg.NucleiTemplates), RateDelay: cfg.RateDelay}
+	opt := model.ToolOptions{HTTPTimeout: cfg.HTTPTimeout, NucleiTemplates: model.Str(cfg.NucleiTemplates), NucleiHeadless: cfg.NucleiHeadless, RateDelay: cfg.RateDelay}
 	if cfg.NSE {
 		opt.NSEScripts = &cfg.NSEScripts
 	}

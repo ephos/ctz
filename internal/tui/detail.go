@@ -93,6 +93,12 @@ func renderOverview(r model.TargetResult, nr nseRun, width int) string {
 	if v := phpSummary(r); v != "" {
 		kv(&b, "PHP", v)
 	}
+	if v := nodeSummary(r); v != "" {
+		kv(&b, "Node2Shell", v)
+	}
+	if v := iisSummary(r); v != "" {
+		kv(&b, "NemesIIS", v)
+	}
 	b.WriteString("\n" + styleHeading.Render("Open ports") + "\n")
 	if len(r.Services) == 0 {
 		b.WriteString(styleSubtle.Render("none") + "\n")
@@ -225,6 +231,92 @@ func phpSummary(r model.TargetResult) string {
 	return styleSubtle.Render("version not disclosed in Server / X-Powered-By")
 }
 
+// nodeInfo returns the Node2Shell assessment that matters most for a target and
+// the banner version behind it. Both are empty when the check did not run.
+func nodeInfo(r model.TargetResult) (assessment, version string) {
+	rank := map[string]int{
+		httpev.NodeUnreachable: 1, httpev.NodeInconclusive: 2, httpev.NodePatched: 3,
+		httpev.NodeUnknown: 4, httpev.NodeUnmapped: 5, httpev.NodeAffected: 6,
+	}
+	for _, e := range r.HTTP.Endpoints {
+		n := e.Node2Shell
+		if n == nil || rank[n.Assessment] <= rank[assessment] {
+			continue
+		}
+		assessment, version = n.Assessment, ""
+		for _, ev := range n.Evidence {
+			if ev.Assessment == n.Assessment {
+				version = ev.Version
+				break
+			}
+		}
+	}
+	return assessment, version
+}
+
+// nodeSummary words the Node2Shell assessment; empty when the check did not run.
+func nodeSummary(r model.TargetResult) string {
+	assessment, version := nodeInfo(r)
+	switch assessment {
+	case httpev.NodeAffected:
+		return styleBad.Render("Node.js "+version+" potentially affected by "+httpev.Node2ShellCVE) + styleSubtle.Render(" (banner only)")
+	case httpev.NodePatched:
+		return "Node.js " + version + styleSubtle.Render(" (banner; has the "+httpev.Node2ShellCVE+" fix)")
+	case httpev.NodeUnmapped:
+		return styleWarn.Render("Node.js "+version) + styleSubtle.Render(" (banner; release line not in the advisory)")
+	case httpev.NodeUnknown:
+		return "Node.js indicated" + styleSubtle.Render(" (version not disclosed)")
+	case httpev.NodeInconclusive:
+		return styleSubtle.Render("no Node.js banner")
+	case httpev.NodeUnreachable:
+		return styleSubtle.Render("not checked; endpoints unreachable")
+	}
+	return ""
+}
+
+// iisInfo returns the NemesIIS assessment that matters most for a target, or
+// "" when the check did not run.
+func iisInfo(r model.TargetResult) (assessment string, legacy bool) {
+	rank := map[string]int{httpev.IISUnreachable: 1, httpev.IISInconclusive: 2, httpev.IISHTTPSys: 3, httpev.IISDetected: 4, httpev.IISAspNet: 5}
+	for _, e := range r.HTTP.Endpoints {
+		if n := e.NemesIIS; n != nil {
+			legacy = legacy || n.LegacyServer
+			if rank[n.Assessment] > rank[assessment] {
+				assessment = n.Assessment
+			}
+		}
+	}
+	return assessment, legacy
+}
+
+// iisFlagged reports whether the target needs its NemesIIS patch verified.
+func iisFlagged(r model.TargetResult) bool {
+	a, _ := iisInfo(r)
+	return a == httpev.IISAspNet || a == httpev.IISDetected || a == httpev.IISHTTPSys
+}
+
+// iisSummary words the NemesIIS assessment; empty when the check did not run.
+func iisSummary(r model.TargetResult) string {
+	assessment, legacy := iisInfo(r)
+	note := styleSubtle.Render(" (patch status unknown)")
+	if legacy {
+		note = styleBad.Render(" (pre-2016 server; may have no fix)")
+	}
+	switch assessment {
+	case httpev.IISAspNet:
+		return styleBad.Render("ASP.NET found: verify "+httpev.NemesIISCVE+" patch") + note
+	case httpev.IISDetected:
+		return styleBad.Render("IIS found: verify "+httpev.NemesIISCVE+" patch") + note
+	case httpev.IISHTTPSys:
+		return styleWarn.Render("HTTP.sys found: verify "+httpev.NemesIISCVE+" patch") + note
+	case httpev.IISInconclusive:
+		return styleSubtle.Render("no IIS or ASP.NET banner; headers can be hidden")
+	case httpev.IISUnreachable:
+		return styleSubtle.Render("not checked; endpoints unreachable")
+	}
+	return ""
+}
+
 func ptr(s *string) string {
 	if s == nil {
 		return ""
@@ -302,6 +394,12 @@ func renderHTTP(r model.TargetResult) string {
 		kv(&b, "Headers", rating)
 		if len(s.MissingHeaders) > 0 {
 			kv(&b, "Missing", strings.Join(s.MissingHeaders, ", "))
+		}
+		if e.NemesIIS != nil {
+			kv(&b, "NemesIIS", iisSummary(model.TargetResult{HTTP: model.HTTPResult{Endpoints: []model.HTTPEndpoint{e}}}))
+		}
+		if e.Node2Shell != nil {
+			kv(&b, "Node2Shell", nodeSummary(model.TargetResult{HTTP: model.HTTPResult{Endpoints: []model.HTTPEndpoint{e}}}))
 		}
 		for _, f := range e.PHPCVEFindings {
 			fmt.Fprintf(&b, "%s PHP %s: potential %s\n", severityStyle("high").Render("[high]"), f.Version, f.CVE)

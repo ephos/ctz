@@ -30,7 +30,8 @@ type field struct {
 	secret bool // masked input, drawn as a bordered box
 	output bool // not a scan option; ctrl+a leaves it alone
 	// implies names the toggle that switches on when this text field is edited
-	// away from base, like the CLI's "implies --vhosts" style flags.
+	// away from base, like the CLI's "implies --vhosts" style flags. On a toggle
+	// it names the parent toggle that must be on whenever this one is.
 	implies string
 	base    string
 	toggle  func(c *config.Config, on bool)
@@ -88,6 +89,29 @@ func (f *form) syncImplied() {
 			if t.kind == kindToggle && t.label == fd.implies {
 				t.on = true
 			}
+		}
+	}
+}
+
+// childToggle is a toggle that needs the toggle labelled parent.
+func childToggle(parent string, fd *field) *field {
+	fd.implies = parent
+	return fd
+}
+
+// flip switches a toggle, keeping parents on while a child is on and turning
+// children off with their parent, so what the form shows is what runs.
+func (f *form) flip(fd *field) {
+	fd.on = !fd.on
+	for _, o := range f.fields {
+		if o.kind != kindToggle {
+			continue
+		}
+		if fd.on && o.label == fd.implies {
+			o.on = true
+		}
+		if !fd.on && o.implies == fd.label {
+			o.on = false
 		}
 	}
 }
@@ -162,12 +186,15 @@ func newFormFor(lookPath func(string) (string, error), getenv func(string) strin
 		toggleField("NSE scripts", "nmap NSE scripts (slower; some may error on busy hosts)", false, func(c *config.Config, on bool) { c.NSE = on }),
 		impliesToggle("NSE scripts", textField("NSE script set", "editing this turns NSE scripts on", "", d.NSEScripts, strSet(func(c *config.Config, v string) { c.NSEScripts = v })))[0],
 		toggleField("HTTP evidence", "GET endpoints, assess security headers", true, func(c *config.Config, on bool) { c.HTTPEvidence = on }),
+		childToggle("HTTP evidence", toggleField("Node2Shell", "CVE-2026-111497 banner check; stays inside the supplied domains; needs HTTP evidence", false, func(c *config.Config, on bool) { c.Node2Shell = on })),
+		childToggle("HTTP evidence", toggleField("NemesIIS", "list IIS/ASP.NET servers to check for the CVE-2026-142748 patch; needs HTTP evidence", false, func(c *config.Config, on bool) { c.NemesIIS = on })),
 		toggleField("WAF detection", "wafw00f on web endpoints", have("wafw00f"), func(c *config.Config, on bool) { c.WAF = on }),
 		toggleField("ipinfo.io", "needs an API key (field below or $IPINFO_API_KEY)", getenv("IPINFO_API_KEY") != "", func(c *config.Config, on bool) { c.IPInfo = on }),
 		toggleField("Registration (RDAP/whois)", "per zone", have("whois"), func(c *config.Config, on bool) { c.Whois = on }),
 		toggleField("Nuclei", "run nuclei on web endpoints", false, func(c *config.Config, on bool) { c.Nuclei = on }),
 		impliesToggle("Nuclei", textField("Nuclei severities", "editing this turns Nuclei on", "", d.NucleiSeverities, strSet(func(c *config.Config, v string) { c.NucleiSeverities = v })))[0],
-		impliesToggle("Nuclei", textField("Nuclei templates", "setting this turns Nuclei on", "default templates", "", strSet(func(c *config.Config, v string) { c.NucleiTemplates = v })))[0],
+		impliesToggle("Nuclei", textField("Nuclei templates", "path, or \"optimizely\" for the embedded set; setting this turns Nuclei on", "default templates", "", strSet(func(c *config.Config, v string) { c.NucleiTemplates = v })))[0],
+		childToggle("Nuclei", toggleField("Nuclei headless", "run browser templates; needs Chrome/Chromium and Nuclei", false, func(c *config.Config, on bool) { c.NucleiHeadless = on })),
 		toggleField("OWASP ZAP baseline", "via Docker", false, func(c *config.Config, on bool) { c.Zap = on }),
 		impliesToggle("OWASP ZAP baseline", textField("ZAP image", "editing this turns ZAP on", "", d.ZapImage, strSet(func(c *config.Config, v string) { c.ZapImage = v })))[0],
 		impliesToggle("OWASP ZAP baseline", textField("ZAP spider (min)", "per endpoint; editing this turns ZAP on", "", strconv.Itoa(d.ZapSpiderMinutes), intSet("ZAP spider minutes", func(c *config.Config, n int) { c.ZapSpiderMinutes = n })))[0],
@@ -217,6 +244,7 @@ func (f *form) config() (config.Config, error) {
 			fd.toggle(&cfg, fd.on)
 		}
 	}
+	cfg.ApplyImplied()
 	return cfg, cfg.Validate()
 }
 
@@ -240,14 +268,14 @@ func (f *form) update(msg tea.Msg) (run bool, cmd tea.Cmd) {
 				return true, nil
 			}
 			if f.fields[f.cursor].kind == kindToggle {
-				f.fields[f.cursor].on = !f.fields[f.cursor].on
+				f.flip(f.fields[f.cursor])
 			} else {
 				f.move(1)
 			}
 			return false, nil
 		case " ":
 			if f.cursor < len(f.fields) && f.fields[f.cursor].kind == kindToggle {
-				f.fields[f.cursor].on = !f.fields[f.cursor].on
+				f.flip(f.fields[f.cursor])
 				return false, nil
 			}
 		}
@@ -379,5 +407,6 @@ func (f *form) lenientConfig() config.Config {
 			fd.toggle(&cfg, fd.on)
 		}
 	}
+	cfg.ApplyImplied()
 	return cfg
 }

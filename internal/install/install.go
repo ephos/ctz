@@ -25,6 +25,7 @@ var systemPkgs = map[string]pkgs{
 	"gobuster": {"gobuster", "gobuster", "gobuster"},
 	"whois":    {"whois", "whois", "whois"},
 	"docker":   {"docker.io", "moby-engine", "docker"},
+	"chromium": {"chromium", "chromium", "chromium"},
 }
 
 // goModules maps ProjectDiscovery tools to their `go install` paths.
@@ -86,7 +87,7 @@ func Plan(missing []string) []Command {
 	for _, m := range missing {
 		has[m] = true
 	}
-	for _, m := range []string{"nmap", "gobuster", "whois", "docker"} {
+	for _, m := range []string{"nmap", "gobuster", "whois", "docker", "chromium"} {
 		if has[m] {
 			sys = append(sys, m)
 		}

@@ -184,3 +184,26 @@ func stripANSI(s string) string {
 	}
 	return b.String()
 }
+
+func TestRunNemesIIS(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Server", "Microsoft-IIS/10.0")
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	cfg := config.Default()
+	cfg.Domain, cfg.NemesIIS = "localhost", true
+	cfg.ApplyImplied()
+	out, err := (&Runner{Cfg: cfg, Exec: fakeExec(u.Port())}).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, h := range out.PrioritizationHint {
+		found = found || h.Category == "NemesIIS Exposure" && h.SeverityHint == "high"
+	}
+	data, _ := report.JSON(out)
+	if !found || !strings.Contains(string(data), `"assessment": "iis_detected"`) || !strings.Contains(string(data), `"nemesiis": true`) {
+		t.Errorf("NemesIIS result missing from output:\n%s", data)
+	}
+}

@@ -67,10 +67,13 @@ func addScanFlags(c *cobra.Command, cfg *config.Config) {
 	f.BoolVar(&cfg.NSE, "nse", false, "run nmap NSE scripts")
 	f.StringVar(&cfg.NSEScripts, "nse-scripts", cfg.NSEScripts, "NSE script set; implies --nse")
 	f.BoolVar(&cfg.HTTPEvidence, "http-evidence", false, "collect HTTP response evidence and header assessments (-he)")
+	f.BoolVar(&cfg.Node2Shell, "node2shell", false, "assess Node2Shell (CVE-2026-111497) from HTTP banners, no exploit payloads; implies --http-evidence")
+	f.BoolVar(&cfg.NemesIIS, "nemesiis", false, "list IIS/ASP.NET servers to check for the NemesIIS (CVE-2026-142748) patch, no exploit payloads; implies --http-evidence, best with --service-version")
 	f.IntVar(&cfg.HTTPTimeout, "http-timeout", cfg.HTTPTimeout, "HTTP request timeout in seconds")
 	f.BoolVar(&cfg.Nuclei, "nuclei", false, "run nuclei against discovered HTTP/HTTPS endpoints (-nu)")
 	f.StringVar(&cfg.NucleiSeverities, "nuclei-severities", cfg.NucleiSeverities, "nuclei severities to include; implies --nuclei")
-	f.StringVar(&cfg.NucleiTemplates, "nuclei-templates", "", "nuclei template path; implies --nuclei")
+	f.StringVar(&cfg.NucleiTemplates, "nuclei-templates", "", "nuclei template path, or \"optimizely\" for the embedded Optimizely set; implies --nuclei")
+	f.BoolVar(&cfg.NucleiHeadless, "nuclei-headless", false, "enable headless nuclei templates (requires Chrome/Chromium); implies --nuclei")
 	f.BoolVar(&cfg.Zap, "zap", false, "run OWASP ZAP baseline scans through Docker (-zap)")
 	f.StringVar(&cfg.ZapImage, "zap-image", cfg.ZapImage, "Docker image for ZAP baseline scans; implies --zap")
 	f.IntVar(&cfg.ZapSpiderMinutes, "zap-spider-minutes", cfg.ZapSpiderMinutes, "minutes of ZAP spidering per endpoint; implies --zap")
@@ -104,6 +107,7 @@ func applyImplied(c *cobra.Command, cfg *config.Config) {
 	if changed("zap-image", "zap-spider-minutes", "zap-timeout-minutes", "zap-max-endpoints") {
 		cfg.Zap = true
 	}
+	cfg.ApplyImplied()
 }
 
 func isTerminal(f *os.File) bool {

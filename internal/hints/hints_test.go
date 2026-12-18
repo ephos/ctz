@@ -51,3 +51,30 @@ func TestTLS(t *testing.T) {
 		t.Errorf("want 2, got %d", len(got))
 	}
 }
+
+func TestOptimizelyHints(t *testing.T) {
+	for id, want := range map[string][2]string{
+		"optimizely-static":              {"info", "inventory"},
+		"optimizely-headless":            {"info", "inventory"},
+		"optimizely-self-hosted":         {"info", "inventory"},
+		"optimizely-static-indicators":   {"high", "nuclei"},
+		"optimizely-headless-indicators": {"high", "nuclei"},
+	} {
+		var c Collector
+		c.Nuclei([]model.NucleiFinding{{TemplateID: id, Severity: "info", MatchedAt: "https://h"}})
+		got := c.Sorted()
+		if len(got) != 1 || got[0].SeverityHint != want[0] || got[0].Category != want[1] {
+			t.Errorf("%s: %+v", id, got)
+		}
+	}
+}
+
+func TestNode2ShellHint(t *testing.T) {
+	for assessment, want := range map[string]int{"potentially_affected": 1, "patched_version_indicated": 0, "runtime_version_unknown": 0} {
+		var c Collector
+		c.HTTP(model.HTTPEndpoint{URL: "https://h", Port: 443, Node2Shell: &model.Node2Shell{Assessment: assessment}})
+		if got := c.Sorted(); len(got) != want {
+			t.Errorf("%s: %d hints, want %d", assessment, len(got), want)
+		}
+	}
+}

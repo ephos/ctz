@@ -28,6 +28,14 @@ type Candidate struct {
 	URL    string
 	Port   int
 	Scheme string
+	// Product is nmap's "product version" for the port; empty without -sV.
+	Product string
+}
+
+// Checks selects the optional assessments Fetch adds.
+type Checks struct {
+	Node2Shell bool // CVE-2026-111497 banners
+	NemesIIS   bool // IIS / ASP.NET inventory for CVE-2026-142748
 }
 
 // EndpointURL renders scheme://host[:port], omitting default ports.
@@ -76,7 +84,14 @@ func Candidates(host string, openPorts []int, services []model.Service) []Candid
 		if scheme == "" {
 			continue
 		}
-		out = append(out, Candidate{URL: EndpointURL(host, p, scheme), Port: p, Scheme: scheme})
+		c := Candidate{URL: EndpointURL(host, p, scheme), Port: p, Scheme: scheme}
+		if s := byPort[p]; s != nil && s.Product != nil {
+			c.Product = *s.Product
+			if s.Version != nil {
+				c.Product += " " + *s.Version
+			}
+		}
+		out = append(out, c)
 	}
 	return out
 }
@@ -98,7 +113,7 @@ var selectedHeaders = []string{
 	"Strict-Transport-Security", "Content-Security-Policy", "X-Frame-Options", "X-Content-Type-Options",
 	"Referrer-Policy", "Permissions-Policy", "Cross-Origin-Opener-Policy", "Cross-Origin-Embedder-Policy",
 	"Cross-Origin-Resource-Policy", "Access-Control-Allow-Origin", "Access-Control-Allow-Credentials",
-	"Cache-Control", "X-Powered-By",
+	"Cache-Control", "X-Powered-By", "X-Node-Version", "X-Nodejs-Version",
 }
 
 // SelectedHeaderValues extracts the headers recorded in the "headers" object.
@@ -123,7 +138,7 @@ func Client(timeout time.Duration) *http.Client {
 }
 
 // Fetch performs one conservative GET and assesses the response.
-func Fetch(ctx context.Context, client *http.Client, c Candidate) model.HTTPEndpoint {
+func Fetch(ctx context.Context, client *http.Client, c Candidate, checks Checks) model.HTTPEndpoint {
 	ep := model.HTTPEndpoint{
 		URL:             c.URL,
 		Port:            c.Port,
@@ -134,6 +149,13 @@ func Fetch(ctx context.Context, client *http.Client, c Candidate) model.HTTPEndp
 		},
 		SecurityHeaderFindings: []model.HeaderFinding{},
 		PHPCVEFindings:         []model.PHPFinding{},
+	}
+	if checks.NemesIIS {
+		n := AssessNemesIIS(false, nil, nil, c.Product)
+		ep.NemesIIS = &n
+	}
+	if checks.Node2Shell {
+		ep.Node2Shell = &model.Node2Shell{Assessment: NodeUnreachable, Evidence: []model.NodeEvidence{}}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.URL, nil)
 	if err != nil {
@@ -173,5 +195,13 @@ func Fetch(ctx context.Context, client *http.Client, c Candidate) model.HTTPEndp
 	ep.SecurityHeaderSummary = summary
 	ep.SecurityHeaderFindings = findings
 	ep.PHPCVEFindings = AssessPHPCVE(flat)
+	if checks.Node2Shell {
+		n := AssessNode2Shell(flat)
+		ep.Node2Shell = &n
+	}
+	if checks.NemesIIS {
+		n := AssessNemesIIS(true, resp.Header, body, c.Product)
+		ep.NemesIIS = &n
+	}
 	return ep
 }

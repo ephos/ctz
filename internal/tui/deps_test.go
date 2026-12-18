@@ -34,7 +34,7 @@ func TestRenderDeps(t *testing.T) {
 	for _, want := range []string{
 		"subfinder", "nmap", "dnsx", "gobuster", "wafw00f", "whois", "nuclei", "docker",
 		"/bin/nmap", "MISSING (required)", "not found (optional)",
-		"2 required tool(s) missing: subfinder, nuclei", "optional tool(s) missing", "Install missing tools", "sudo dnf install -y gobuster whois moby-engine golang pipx", "sudo pacman -S --needed",
+		"2 required tool(s) missing: subfinder, nuclei", "optional tool(s) missing", "Install missing tools", "sudo dnf install -y gobuster whois moby-engine chromium golang pipx", "sudo pacman -S --needed",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("popup missing %q:\n%s", want, out)

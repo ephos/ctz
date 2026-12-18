@@ -73,8 +73,8 @@ func fakeLook(have ...string) func(string) (string, error) {
 func TestDependencyReport(t *testing.T) {
 	c := Default()
 	r := c.DependencyReport(fakeLook("nmap", "docker"))
-	if len(r) != 8 {
-		t.Fatalf("want 8 tools, got %d", len(r))
+	if len(r) != 9 {
+		t.Fatalf("want 9 tools, got %d", len(r))
 	}
 	by := map[string]Dependency{}
 	for _, d := range r {
@@ -108,5 +108,28 @@ func TestValidateAcceptsDefaultWordlist(t *testing.T) {
 	c.Wordlist = "/nonexistent/list.txt"
 	if err := c.Validate(); err == nil {
 		t.Fatal("a missing wordlist file should still fail")
+	}
+}
+
+func TestHeadlessBrowserDependency(t *testing.T) {
+	c := Default()
+	c.NucleiHeadless = true
+	c.ApplyImplied()
+	if !c.Nuclei {
+		t.Error("headless should turn nuclei on")
+	}
+	find := func(have ...string) Dependency {
+		for _, d := range c.DependencyReport(fakeLook(have...)) {
+			if d.Name == "chromium" {
+				return d
+			}
+		}
+		return Dependency{}
+	}
+	if d := find(); !d.Required || d.Found {
+		t.Errorf("no browser: %+v", d)
+	}
+	if d := find("google-chrome-stable"); !d.Found || d.Path != "/usr/bin/google-chrome-stable" {
+		t.Errorf("Chrome should satisfy the browser requirement: %+v", d)
 	}
 }

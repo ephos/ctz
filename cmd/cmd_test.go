@@ -28,3 +28,24 @@ func TestImpliedFlags(t *testing.T) {
 		t.Errorf("implied flags not applied: %+v", cfg)
 	}
 }
+
+func TestNewFlagsImplyTheirFeature(t *testing.T) {
+	s := newScanCmd()
+	if err := s.cmd.ParseFlags([]string{"-d", "x.com", "--node2shell", "--nuclei-headless"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := *s.cfg
+	applyImplied(s.cmd, &cfg)
+	if !cfg.HTTPEvidence || !cfg.Nuclei {
+		t.Errorf("implied features not applied: %+v", cfg)
+	}
+	s = newScanCmd()
+	if err := s.cmd.ParseFlags([]string{"-d", "x.com", "--nemesiis"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg = *s.cfg
+	applyImplied(s.cmd, &cfg)
+	if !cfg.NemesIIS || !cfg.HTTPEvidence {
+		t.Errorf("--nemesiis should turn HTTP evidence on: %+v", cfg)
+	}
+}

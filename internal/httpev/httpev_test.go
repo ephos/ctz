@@ -106,7 +106,7 @@ func TestFetchSingleGETWithFindings(t *testing.T) {
 		fmt.Fprint(w, "<html><title> Example\n Page </title></html>")
 	}))
 	defer srv.Close()
-	ep := Fetch(context.Background(), Client(2*time.Second), candidateFor(t, srv))
+	ep := Fetch(context.Background(), Client(2*time.Second), candidateFor(t, srv), Checks{})
 	if !ep.Reachable || *ep.StatusCode != 200 {
 		t.Fatalf("unexpected endpoint: %+v", ep)
 	}
@@ -130,12 +130,12 @@ func TestFetchStatusAndUnreachable(t *testing.T) {
 		w.WriteHeader(http.StatusForbidden)
 	}))
 	cand := candidateFor(t, srv)
-	ep := Fetch(context.Background(), Client(2*time.Second), cand)
+	ep := Fetch(context.Background(), Client(2*time.Second), cand, Checks{})
 	if !ep.Reachable || *ep.StatusCode != 403 || len(ep.PHPCVEFindings) != 2 {
 		t.Errorf("403 should be a reachable response with findings: %+v", ep)
 	}
 	srv.Close()
-	ep = Fetch(context.Background(), Client(2*time.Second), cand)
+	ep = Fetch(context.Background(), Client(2*time.Second), cand, Checks{})
 	if ep.Reachable || ep.Error == nil || len(ep.PHPCVEFindings) != 0 {
 		t.Errorf("closed server should be unreachable: %+v", ep)
 	}

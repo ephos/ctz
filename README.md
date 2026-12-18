@@ -21,7 +21,8 @@ go build -o ctz .
 Everything the original script did in Python is built in. These external tools
 are still executed when the matching feature is used: `subfinder` and `nmap`
 (always), `dnsx` (`--wordlist`), `gobuster` (`--vhosts`), `wafw00f` (`--waf`),
-`whois` (`--whois`), `nuclei` (`--nuclei`), and `docker` (`--zap`). See the
+`whois` (`--whois`), `nuclei` (`--nuclei`), Chromium or Google Chrome
+(`--nuclei-headless`), and `docker` (`--zap`). See the
 [top-level README](../README.md) for installation.
 
 ## CLI
@@ -69,8 +70,83 @@ Differences from the script:
   only field not in the script's schema.
 - As in the script, setting a dependent option implies its feature
   (`--vhost-wordlist`/`--vhost-url` → `--vhosts`, `--nse-scripts` → `--nse`,
-  `--nuclei-severities`/`--nuclei-templates` → `--nuclei`, any `--zap-*` →
-  `--zap`).
+  `--nuclei-severities`/`--nuclei-templates`/`--nuclei-headless` → `--nuclei`,
+  `--node2shell`/`--nemesiis` → `--http-evidence`, any `--zap-*` → `--zap`).
+- The Optimizely templates are embedded: `--nuclei-templates optimizely` selects
+  them; any other value is passed to nuclei as a path (use `./optimizely` for a
+  directory of that name).
+- `--node2shell` reads only the `Server`, `X-Powered-By`, `X-Node-Version` and
+  `X-Nodejs-Version` headers and ignores absent ones. The script counts an absent
+  `X-Node-Version` as a Node.js indicator, so it reports
+  `runtime_version_unknown` where ctz reports `inconclusive` or
+  `patched_version_indicated`.
+
+### Node2Shell banner assessment
+
+```console
+ctz -df domains.txt --node2shell -p 80,443 -oj
+```
+
+Assesses CVE-2026-111497 (Node.js Brotli decoder) from version banners and adds a
+`node2shell` object to each HTTP endpoint:
+
+| Assessment | Meaning |
+| --- | --- |
+| `potentially_affected` | 22 before 22.23.4, 24 before 24.22.1, 26 before 26.12.1, or an end-of-life line; adds a high-priority hint |
+| `patched_version_indicated` | the banner version has the fix for this CVE; later Node.js security fixes are not assessed |
+| `unsupported_or_unmapped_version` | a release line the advisory does not cover |
+| `runtime_version_unknown` | Node.js or a framework such as Express is named, without a version |
+| `inconclusive` | no Node.js banner |
+| `unreachable` | no response; `checked` is false |
+
+It sends ordinary GET requests, never malformed Brotli data, and does not follow
+redirects that leave the supplied domains. Banners can be stale, spoofed or
+backported, so confirm against the installed runtime. See the
+[Node.js advisory](https://nodejs.org/en/blog/vulnerability/october-2026-security-releases).
+
+### NemesIIS inventory
+
+```console
+ctz -df domains.txt --nemesiis -sv -oj
+```
+
+Lists servers that need the NemesIIS patch (CVE-2026-142748, ASP.NET on .NET
+Framework) verified. This check is not in the original script. It adds a
+`nemesiis` object to each HTTP endpoint and a hint for every match:
+
+| Assessment | Evidence | Hint |
+| --- | --- | --- |
+| `aspnet_framework_indicated` | `X-AspNet-Version`, `X-AspNetMvc-Version`, classic ASP.NET cookie names, `__VIEWSTATE` | high |
+| `iis_detected` | IIS in `Server` or nmap's service data, `X-Powered-By: ASP.NET` | high |
+| `http_sys_detected` | only `Microsoft-HTTPAPI` | medium |
+| `inconclusive` | no sign of IIS; headers can be hidden, so this is not a clean result | none |
+| `unreachable` | no response and no nmap match | none |
+
+**It cannot tell whether a server is patched.** It sends ordinary GET requests, no
+exploit payloads, does not follow redirects that leave the supplied domains, and
+records cookie names but not values. `legacy_server` is true for IIS older than 10
+(before Windows Server 2016), which may have no fix. `-sv` adds nmap's evidence
+for servers that hide their headers. See the
+[CISA alert](https://www.cisa.gov/news-events/alerts/2026/12/10/critical-vulnerabilities-impacting-aspnet-and-net-framework-require-immediate-patching).
+
+### Optimizely detection
+
+```console
+ctz -df domains.txt -oj --nuclei-headless --nuclei-templates optimizely
+```
+
+`--nuclei-headless` passes `-headless` to nuclei and allows more time per
+endpoint. Without it only the two static templates run, which cannot see tags
+added by JavaScript (for example through Google Tag Manager).
+
+- `optimizely-static`, `optimizely-headless` and `optimizely-self-hosted` report
+  current use as `info` inventory hints. Use of Optimizely is not a vulnerability.
+- `optimizely-static-indicators` and `optimizely-headless-indicators` look for the
+  November 2026 incident indicators `1688360.cc` and `webshell.lol`, and give high
+  hints. The headless one also matches any `.icu` host, which alone does not
+  establish compromise.
+
+Results describe the page as served now, not what it served during the incident.
 
 ## TUI
 
@@ -90,7 +166,9 @@ on short terminals.
 Each toggle has its settings underneath it: NSE script set; vhost wordlist,
 scheme and base URL; nuclei severities and templates; ZAP image, spider
 minutes, timeout and max endpoints. Editing one of these turns its toggle on
-(the same implication the CLI applies), so what you see is what runs.
+(the same implication the CLI applies), so what you see is what runs. Node2Shell
+and NemesIIS turn HTTP evidence on and Nuclei headless turns Nuclei on; switching the parent
+off switches them off.
 
 Defaults:
 
@@ -101,7 +179,7 @@ Defaults:
 | Registration (RDAP/whois) | on if `whois` is installed |
 | DNS wordlist | `default` (embedded list, enables `dnsx` brute-force) if `dnsx` is installed, else empty |
 | ipinfo.io | on if `$IPINFO_API_KEY` is set |
-| NSE scripts, Nuclei, ZAP, Vhost enumeration | off |
+| NSE scripts, Node2Shell, NemesIIS, Nuclei, Nuclei headless, ZAP, Vhost enumeration | off |
 
 Options that need an extra tool start off unless the tool is present, so a
 default run never stops on a missing dependency. NSE stays off because it is the

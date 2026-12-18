@@ -7,6 +7,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
+	"ctz/internal/httpev"
 	"ctz/internal/model"
 	"ctz/internal/scan"
 )
@@ -74,8 +75,8 @@ func targetHints(out *model.Output, target string) []model.Hint {
 	return hs
 }
 
-// badges is the headline row: connectivity, certificate state, WAF, PHP and
-// finding counts.
+// badges is the headline row: connectivity, certificate state, WAF, PHP,
+// Node.js and finding counts.
 func badges(r model.TargetResult, hints []model.Hint) []string {
 	var out []string
 	if r.Connected {
@@ -103,6 +104,12 @@ func badges(r model.TargetResult, hints []model.Hint) []string {
 		out = append(out, pill("⚠ PHP "+st.version, colBad))
 	} else if st.version != "" {
 		out = append(out, pill("PHP "+st.version, colAccent))
+	}
+	if a, v := nodeInfo(r); a == httpev.NodeAffected {
+		out = append(out, pill("⚠ NODE "+v, colBad))
+	}
+	if iisFlagged(r) {
+		out = append(out, pill("⚠ IIS: VERIFY PATCH", colBad))
 	}
 	counts := map[string]int{}
 	for _, h := range hints {
@@ -345,6 +352,13 @@ func webCard(r model.TargetResult, w int) string {
 	if st := phpInfo(r); len(st.cves) > 0 {
 		body = append(body, styleBad.Render("⚠ PHP "+st.version+" potentially affected by "+strings.Join(st.cves, ", "))+styleSubtle.Render(" (banner only)"))
 	}
+	if iisFlagged(r) {
+		body = append(body, "⚠ "+iisSummary(r))
+	}
+	node, _ := nodeInfo(r)
+	if node == httpev.NodeAffected {
+		body = append(body, "⚠ "+nodeSummary(r))
+	}
 
 	waf := styleSubtle.Render("not checked")
 	switch {
@@ -362,7 +376,7 @@ func webCard(r model.TargetResult, w int) string {
 		}
 	}
 	border := lipgloss.TerminalColor(colAccent)
-	if len(phpInfo(r).cves) > 0 {
+	if len(phpInfo(r).cves) > 0 || node == httpev.NodeAffected || iisFlagged(r) {
 		border = colBad
 	}
 	return card("Web & technology", body, w, border)
