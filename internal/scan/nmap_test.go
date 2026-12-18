@@ -142,3 +142,11 @@ func TestNmapCommand(t *testing.T) {
 		t.Error("-sV should only appear when version detection was on")
 	}
 }
+
+func TestArgsEndOptionsBeforeHostname(t *testing.T) {
+	cfg := config.Default()
+	a := Args(&cfg, "-sT", "/tmp/x.xml", "h.example.com", "80", true, 30)
+	if n := len(a); a[n-2] != "--" || a[n-1] != "h.example.com" {
+		t.Errorf("args should end with -- and the hostname: %v", a)
+	}
+}

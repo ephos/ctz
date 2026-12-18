@@ -19,6 +19,7 @@ import (
 	"ctz/internal/model"
 	"ctz/internal/report"
 	"ctz/internal/runner"
+	"ctz/internal/sanitize"
 )
 
 type phase int
@@ -32,7 +33,8 @@ const (
 type (
 	eventMsg runner.Event
 	doneMsg  struct {
-		out *model.Output
+		out *model.Output // sanitized for display
+		raw *model.Output // as collected; this is what gets saved
 		err error
 	}
 )
@@ -63,8 +65,9 @@ type Model struct {
 
 	// results
 	out    *model.Output
-	browse bool // reviewing finished targets while the scan is still running
-	live   bool // out holds an unfinished scan (running, cancelled or failed)
+	raw    *model.Output // unsanitized copy of out, for saving
+	browse bool          // reviewing finished targets while the scan is still running
+	live   bool          // out holds an unfinished scan (running, cancelled or failed)
 	cursor int
 	tab    int
 	detail viewport.Model
@@ -118,16 +121,18 @@ func (m Model) startScan(cfg config.Config) (Model, tea.Cmd) {
 	m.phase = phaseRunning
 	m.log, m.index, m.total, m.current, m.status = nil, 0, 0, "", ""
 	m.stage, m.partial = "", nil
-	m.out, m.browse, m.live = nil, false, false
-	m.out, m.browse, m.live = nil, false, false
+	m.out, m.raw, m.browse, m.live = nil, nil, false, false
+	m.out, m.raw, m.browse, m.live = nil, nil, false, false
 	m.events = make(chan tea.Msg, 256)
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	ch := m.events
 	go func() {
-		r := runner.New(cfg, func(e runner.Event) { ch <- eventMsg(e) })
+		// Event text and results come from scanned hosts; strip terminal control
+		// sequences before anything is drawn.
+		r := runner.New(cfg, func(e runner.Event) { ch <- eventMsg(sanitize.Deep(e)) })
 		out, err := r.Run(ctx)
-		ch <- doneMsg{out: out, err: err}
+		ch <- doneMsg{out: sanitize.Deep(out), raw: out, err: err}
 	}()
 	return m, tea.Batch(m.spin.Tick, waitForEvent(ch))
 }
@@ -277,7 +282,7 @@ func (m Model) updateRunning(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.form.err = "scan failed: " + msg.err.Error()
 			return m, nil
 		}
-		m.out, m.live, m.browse = msg.out, false, false
+		m.out, m.raw, m.live, m.browse = msg.out, msg.raw, false, false
 		m.phase, m.cursor, m.tab = phaseResults, 0, 0
 		m.resizeDetail()
 		m.refreshDetail()
@@ -290,7 +295,11 @@ func (m Model) updateRunning(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) save() {
-	path, err := report.Save(m.out, m.cfg.OutDir)
+	out := m.raw
+	if out == nil {
+		out = m.out
+	}
+	path, err := report.Save(out, m.cfg.OutDir)
 	if err != nil {
 		m.status = styleBad.Render("save failed: " + err.Error())
 		return

@@ -80,6 +80,13 @@ Differences from the script:
   `X-Node-Version` as a Node.js indicator, so it reports
   `runtime_version_unknown` where ctz reports `inconclusive` or
   `patched_version_indicated`.
+- HTTP evidence never follows a redirect that leaves the supplied domains; the
+  redirect response itself is recorded. The script follows redirects anywhere.
+- Domains and discovered names must be plain DNS names; anything else is
+  rejected or dropped. Lines starting with `#` in a domains file are comments.
+- `connectivity-results.json` is written with mode `0600`.
+- The TUI strips terminal control characters from text that came from scanned
+  hosts. The saved JSON keeps the original values.
 
 ### Node2Shell banner assessment
 

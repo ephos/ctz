@@ -4,6 +4,7 @@ package registration
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -111,6 +112,9 @@ func NormalizeWhoisServer(server string) string {
 	return strings.TrimSpace(s)
 }
 
+// maxResponseBytes caps how much of an RDAP or bootstrap response is read.
+const maxResponseBytes = 4 << 20
+
 // Client resolves registration data.
 type Client struct {
 	Run           execx.Runner
@@ -143,7 +147,7 @@ func (c *Client) readJSON(ctx context.Context, u string) map[string]any {
 	}
 	defer resp.Body.Close()
 	var m map[string]any
-	if json.NewDecoder(resp.Body).Decode(&m) != nil {
+	if json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(&m) != nil {
 		return nil
 	}
 	return m

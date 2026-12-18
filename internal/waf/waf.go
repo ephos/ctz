@@ -176,7 +176,10 @@ func serverHeader(ctx context.Context, url string) string {
 		return ""
 	}
 	req.Header.Set("User-Agent", "connectivity-test-zone")
-	resp, err := httpev.Client(5 * time.Second).Do(req)
+	client := httpev.Client(5 * time.Second)
+	// The header wanted is this endpoint's own; never follow it elsewhere.
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
 		return ""
 	}

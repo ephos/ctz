@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"context"
 	_ "embed"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,10 +22,25 @@ var defaultVhostWordlist []byte
 //go:embed wordlist.txt
 var defaultDNSWordlist []byte
 
-// LoadDomains reads, lowercases, trims and de-duplicates root domains.
+var hostnameRe = regexp.MustCompile(`^[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?)*$`)
+
+// ValidHostname reports whether name (already lower-cased, no trailing dot) is
+// a plain DNS name. Names are used as command arguments and in file names, so
+// anything else -- a leading "-", a path separator, shell syntax, a wildcard --
+// is refused rather than passed on.
+func ValidHostname(name string) bool {
+	return len(name) <= 253 && hostnameRe.MatchString(name)
+}
+
+// LoadDomains reads, lowercases, trims and de-duplicates root domains. A root
+// that is not a valid hostname is an error.
 func LoadDomains(cfg *config.Config) ([]string, error) {
 	if cfg.DomainsFile == "" {
-		return []string{strings.ToLower(strings.TrimSuffix(cfg.Domain, "."))}, nil
+		d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(cfg.Domain), "."))
+		if !ValidHostname(d) {
+			return nil, fmt.Errorf("not a valid domain name: %q", cfg.Domain)
+		}
+		return []string{d}, nil
 	}
 	f, err := os.Open(cfg.DomainsFile)
 	if err != nil {
@@ -35,9 +51,13 @@ func LoadDomains(cfg *config.Config) ([]string, error) {
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(sc.Text()), "."))
-		if d != "" {
-			set[d] = true
+		if d == "" || strings.HasPrefix(d, "#") {
+			continue
 		}
+		if !ValidHostname(d) {
+			return nil, fmt.Errorf("not a valid domain name in %s: %q", cfg.DomainsFile, d)
+		}
+		set[d] = true
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
@@ -54,13 +74,13 @@ func sortedSet(set map[string]bool) []string {
 	return out
 }
 
-// FilterDomainHosts keeps lower-cased hosts equal to or under root.
+// FilterDomainHosts keeps lower-cased, valid hostnames equal to or under root.
 func FilterDomainHosts(lines []string, root string) []string {
 	re := regexp.MustCompile(`(^|\.)` + regexp.QuoteMeta(root) + `$`)
 	var out []string
 	for _, l := range lines {
 		l = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(l), "."))
-		if l != "" && re.MatchString(l) {
+		if re.MatchString(l) && ValidHostname(l) {
 			out = append(out, l)
 		}
 	}

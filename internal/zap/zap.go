@@ -99,13 +99,22 @@ func trunc(s string, n int) string {
 
 func runOne(ctx context.Context, run execx.Runner, cfg *config.Config, url string, index int) model.ZapFinding {
 	res := model.ZapFinding{Target: url, Mode: "baseline-passive", Alerts: []model.ZapAlert{}, Errors: []string{}}
-	dir, err := os.MkdirTemp("/tmp", "zap-")
+	// The container user must be able to write the report, so the mounted
+	// directory is world-writable; its 0700 parent keeps other local users out.
+	// The bind mount gives the container the directory itself, so the parent's
+	// mode does not apply inside it.
+	parent, err := os.MkdirTemp("/tmp", "zap-")
 	if err != nil {
 		res.Errors = append(res.Errors, "OWASP ZAP failed to start through Docker: "+err.Error())
 		return res
 	}
-	defer os.RemoveAll(dir)
-	_ = os.Chmod(dir, 0o777) //nolint:gosec // container user must be able to write the report
+	defer os.RemoveAll(parent)
+	dir := filepath.Join(parent, "wrk")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		res.Errors = append(res.Errors, "OWASP ZAP failed to start through Docker: "+err.Error())
+		return res
+	}
+	_ = os.Chmod(dir, 0o777) //nolint:gosec // see above
 	reportName := fmt.Sprintf("zap-%d.json", index)
 	reportPath := filepath.Join(dir, reportName)
 	args := []string{

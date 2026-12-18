@@ -4,6 +4,7 @@ package ipinfo
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -47,7 +48,7 @@ func (c *Client) Lookup(ctx context.Context, ip string) map[string]any {
 		req.Header.Set("User-Agent", "connectivity-test-zone")
 		if resp, err := c.HTTP.Do(req); err == nil {
 			defer resp.Body.Close()
-			if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+			if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
 				payload = nil
 			}
 		}

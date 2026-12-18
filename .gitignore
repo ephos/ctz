@@ -48,3 +48,6 @@ scan-*.xml
 *.secret
 .env.*
 secrets*
+
+# appsec-scan reports: findings about this code, never commit
+security-scan/

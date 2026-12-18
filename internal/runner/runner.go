@@ -180,10 +180,10 @@ func (r *Runner) Run(ctx context.Context) (*model.Output, error) {
 	r.info("Testing connectivity...")
 
 	hc := &hints.Collector{}
-	client := httpev.Client(time.Duration(cfg.HTTPTimeout) * time.Second)
-	if cfg.Node2Shell || cfg.NemesIIS { // headers from another site are not evidence about the target
-		client = httpev.ScopedClient(time.Duration(cfg.HTTPTimeout)*time.Second, domains)
-	}
+	// Redirects that leave the scanned zones are recorded, never followed: the
+	// answer from another site is not evidence about the target, and requesting
+	// it would take the scan out of scope (or into the operator's own network).
+	client := httpev.ScopedClient(time.Duration(cfg.HTTPTimeout)*time.Second, domains)
 	results := make([]model.TargetResult, 0, len(targets))
 	var httpURLs []string
 

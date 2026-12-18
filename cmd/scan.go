@@ -15,6 +15,7 @@ import (
 	"ctz/internal/install"
 	"ctz/internal/report"
 	"ctz/internal/runner"
+	"ctz/internal/sanitize"
 )
 
 const (
@@ -138,11 +139,12 @@ func (s *scanCmd) run(c *cobra.Command) error {
 	defer stop()
 
 	r := runner.New(cfg, func(e runner.Event) {
+		msg := sanitize.Text(e.Msg) // may quote tool output or remote names
 		if e.Level == runner.Warn {
-			fmt.Fprintf(os.Stderr, "%s %s\n", warnPx, e.Msg)
+			fmt.Fprintf(os.Stderr, "%s %s\n", warnPx, msg)
 			return
 		}
-		fmt.Fprintf(os.Stderr, "%s %s\n", infoPx, e.Msg)
+		fmt.Fprintf(os.Stderr, "%s %s\n", infoPx, msg)
 	})
 	out, err := r.Run(ctx)
 	if err != nil {

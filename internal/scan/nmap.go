@@ -161,7 +161,7 @@ func Args(cfg *config.Config, scanType, xmlPath, hostname, ports string, detail 
 	if detail && cfg.NSE {
 		args = append(args, "--script", cfg.NSEScripts, "--script-timeout", "30s")
 	}
-	return append(args, hostname)
+	return append(args, "--", hostname) // "--": a name can never be read as an option
 }
 
 // ScanType is -sS as root, -sT otherwise.

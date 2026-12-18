@@ -34,12 +34,17 @@ func Save(out *model.Output, dir string) (string, error) {
 	}
 	path := "./" + config.JSONFilename
 	if dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return "", err
 		}
 		path = filepath.Join(strings.TrimRight(dir, "/"), config.JSONFilename)
 	}
-	return path, os.WriteFile(path, data, 0o644)
+	// Results are reconnaissance data: readable by the owner only. WriteFile
+	// keeps the mode of a file that already exists, so tighten that too.
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return path, err
+	}
+	return path, os.Chmod(path, 0o600)
 }
 
 const (

@@ -3,6 +3,7 @@ package enum
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -69,5 +70,29 @@ func TestDnsxDefaultWordlistUsesEmbedded(t *testing.T) {
 	}
 	if !strings.Contains(cand, "www.example.com") || strings.Count(cand, "\n") < 1000 {
 		t.Errorf("candidates not built from embedded list (%d lines)", strings.Count(cand, "\n"))
+	}
+}
+
+func TestHostnameValidation(t *testing.T) {
+	bad := []string{"-on.example.com", "--script=x.example.com", "a;id.example.com", "../../x.example.com", "*.example.com", "a b.example.com", "a..example.com", "x-.example.com"}
+	got := FilterDomainHosts(append(bad, "ok.example.com", "_dmarc.example.com", "a-b.example.com"), "example.com")
+	want := []string{"ok.example.com", "_dmarc.example.com", "a-b.example.com"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("FilterDomainHosts = %v, want %v", got, want)
+	}
+	for _, d := range []string{"x/../../out", "-d", "exa mple.com", "$(id).com"} {
+		if _, err := LoadDomains(&config.Config{Domain: d}); err == nil {
+			t.Errorf("LoadDomains accepted %q", d)
+		}
+	}
+	if d, err := LoadDomains(&config.Config{Domain: "Example.COM."}); err != nil || d[0] != "example.com" {
+		t.Errorf("LoadDomains = %v, %v", d, err)
+	}
+	f := filepath.Join(t.TempDir(), "domains.txt")
+	if err := os.WriteFile(f, []byte("# zones\nexample.com\n\n../etc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadDomains(&config.Config{DomainsFile: f}); err == nil {
+		t.Error("LoadDomains accepted a bad line in the domains file")
 	}
 }
