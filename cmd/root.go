@@ -14,7 +14,7 @@ var legacyShorts = map[string]string{
 	"-df": "--domains-file", "-wl": "--wordlist", "-vh": "--vhosts", "-vwl": "--vhost-wordlist",
 	"-vs": "--vhost-scheme", "-vu": "--vhost-url", "-wf": "--waf", "-ii": "--ipinfo", "-wi": "--whois",
 	"-sv": "--service-version", "-he": "--http-evidence", "-nu": "--nuclei", "-zap": "--zap",
-	"-oj": "--outjson", "-od": "--outdir",
+	"-oj": "--outjson", "-od": "--outdir", "-co": "--connected-only",
 }
 
 func rewriteLegacy(args []string) []string {

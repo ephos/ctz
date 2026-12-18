@@ -1,0 +1,407 @@
+package tui
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/charmbracelet/bubbles/progress"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"ctz/internal/httpev"
+	"ctz/internal/model"
+	"ctz/internal/report"
+	"ctz/internal/runner"
+	"ctz/internal/verify"
+)
+
+// Keep every test away from the real sign-off file in the user's config.
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "ctz-tui-test-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("XDG_CONFIG_HOME", dir)
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+func featureOutput() *model.Output {
+	php := model.HTTPEndpoint{URL: "https://d.example.com", Port: 443, Reachable: true,
+		PHPCVEFindings: httpev.AssessPHPCVE(map[string]string{"x-powered-by": "PHP/8.2.10"})}
+	nginx := "nginx/1.24.0"
+	return &model.Output{
+		Domain:       "example.com",
+		ToolMetadata: model.ToolMetadata{SchemaVersion: "2.0"},
+		Results: []model.TargetResult{
+			{Target: "a.example.com", IPAddress: "192.0.2.1", Resolved: true, Connected: true, Ports: []int{80}, WebServer: &nginx},
+			{Target: "b.example.com", IPAddress: "192.0.2.2", Resolved: true, Ports: []int{}},
+			{Target: "c.example.com", IPAddress: "192.0.2.3", Resolved: true, Connected: true, Ports: []int{3389}},
+			{Target: "d.example.com", IPAddress: "192.0.2.4", Resolved: true, Connected: true, Ports: []int{443},
+				HTTP: model.HTTPResult{Checked: true, Endpoints: []model.HTTPEndpoint{php}}},
+		},
+		PrioritizationHint: []model.Hint{
+			{Target: "c.example.com", SeverityHint: "critical", Category: "rdp", Reason: "RDP exposed"},
+			{Target: "a.example.com", SeverityHint: "low", Category: "tls", Reason: "cert"},
+		},
+	}
+}
+
+func featureModel(t *testing.T) Model {
+	t.Helper()
+	m := newModel(filepath.Join(t.TempDir(), "verified.json"))
+	m.showDeps = false
+	m.cfg.OutDir = t.TempDir()
+	m.showOutput(featureOutput())
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	return next.(Model)
+}
+
+func typeKeys(m Model, keys string) Model {
+	for _, r := range keys {
+		next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		m = next.(Model)
+	}
+	return m
+}
+
+func listedNames(m Model) string {
+	var names []string
+	for _, i := range m.listed() {
+		names = append(names, strings.TrimSuffix(m.out.Results[i].Target, ".example.com"))
+	}
+	return strings.Join(names, ",")
+}
+
+func TestFilterSortSearch(t *testing.T) {
+	m := featureModel(t)
+	if got := listedNames(m); got != "a,b,c,d" {
+		t.Fatalf("default list = %s", got)
+	}
+	m = typeKeys(m, "c")
+	if got := listedNames(m); got != "a,c,d" {
+		t.Errorf("connected only = %s", got)
+	}
+	m = typeKeys(m, "f") // high or critical hint, or an open verification item
+	if got := listedNames(m); got != "c,d" {
+		t.Errorf("flagged = %s", got)
+	}
+	if v := m.View(); !strings.Contains(v, "showing 2 of 4") || !strings.Contains(v, "flagged only") || !strings.Contains(v, "connected only") {
+		t.Errorf("header should describe the filters:\n%s", v)
+	}
+	m = typeKeys(m, "cf")
+	m = typeKeys(m, "o")
+	if got := listedNames(m); got != "c,d,a,b" { // critical, open item (high), low, none
+		t.Errorf("sorted by severity = %s", got)
+	}
+	m = typeKeys(m, "o")
+
+	// Selection follows the target, not the row number.
+	m = press(press(press(m, tea.KeyDown), tea.KeyDown), tea.KeyDown) // d
+	m = typeKeys(m, "f")
+	if r, _ := m.selected(); r.Target != "d.example.com" {
+		t.Errorf("selection should stay on d, got %s", r.Target)
+	}
+	m = typeKeys(m, "f")
+
+	// Search: letters that are shortcuts elsewhere are just text here.
+	m = typeKeys(m, "/")
+	if !m.searching {
+		t.Fatal("/ should open the search box")
+	}
+	m = typeKeys(m, "d.")
+	if m.showDeps || m.phase != phaseResults {
+		t.Fatal("typing d in the search box must not open the dependency popup")
+	}
+	if got := listedNames(m); got != "d" {
+		t.Errorf("search d. = %s", got)
+	}
+	m = press(m, tea.KeyEnter)
+	if m.searching || listedNames(m) != "d" {
+		t.Errorf("enter should keep the filter: searching=%v list=%s", m.searching, listedNames(m))
+	}
+	m = press(typeKeys(m, "/"), tea.KeyEsc)
+	if listedNames(m) != "a,b,c,d" {
+		t.Errorf("esc should clear the search: %s", listedNames(m))
+	}
+	for query, want := range map[string]string{"nginx": "a", "3389": "c", "192.0.2.2": "b", "zzz": ""} {
+		s := press(typeKeys(typeKeys(m, "/"), query), tea.KeyEnter)
+		if got := listedNames(s); got != want {
+			t.Errorf("search %q = %q, want %q", query, got, want)
+		}
+		if want == "" && !strings.Contains(s.View(), "no targets match") {
+			t.Error("an empty result should say so")
+		}
+	}
+}
+
+func TestSignOffAndWorklist(t *testing.T) {
+	m := featureModel(t)
+
+	m = typeKeys(m, "v") // a.example.com has nothing to verify
+	if m.picker != nil || !strings.Contains(m.status, "nothing to verify") {
+		t.Fatalf("no popup expected: picker=%v status=%q", m.picker, m.status)
+	}
+	m = press(press(press(m, tea.KeyDown), tea.KeyDown), tea.KeyDown) // d
+	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "? VERIFY PHP 8.2.10") || !strings.Contains(v, "? d.example.com") {
+		t.Fatalf("unverified item should show as a question, not an alarm:\n%s", v)
+	}
+
+	m = typeKeys(m, "6")
+	if v := ansi.ReplaceAllString(m.detail.View(), ""); !strings.Contains(v, "1 to verify · 0 signed off") || !strings.Contains(v, "d.example.com  PHP 8.2.10  to verify") || !strings.Contains(v, "php -v") {
+		t.Errorf("worklist tab:\n%s", v)
+	}
+	m = typeKeys(m, "1")
+
+	m = typeKeys(m, "v")
+	if m.picker == nil || !strings.Contains(m.View(), "Sign off: d.example.com") {
+		t.Fatal("v should open the sign-off popup")
+	}
+	m = typeKeys(m, "p")
+	m = press(m, tea.KeyEsc)
+	if m.picker != nil {
+		t.Fatal("esc should close the popup")
+	}
+	r, _ := m.selected()
+	if verify.Status(r, verify.PHP) != verify.Patched {
+		t.Fatalf("sign-off not applied: %+v", r.Verification)
+	}
+	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "✓ PHP 8.2.10 PATCHED") || strings.Contains(v, "? VERIFY") || strings.Contains(v, "? d.example.com") {
+		t.Errorf("patched item should show as settled:\n%s", v)
+	}
+	if verify.Status(m.raw.Results[3], verify.PHP) != verify.Patched {
+		t.Error("the copy that gets saved should carry the sign-off")
+	}
+	if listedNames(typeKeys(m, "f")) != "c" {
+		t.Error("a signed-off target should drop out of the flagged filter")
+	}
+
+	// It is saved with the results, and remembered for the next scan.
+	m = typeKeys(m, "s")
+	data, err := os.ReadFile(filepath.Join(m.cfg.OutDir, "connectivity-results.json"))
+	if err != nil || !strings.Contains(string(data), `"verification"`) || !strings.Contains(string(data), `"status": "patched"`) {
+		t.Errorf("saved JSON should include the sign-off: %v", err)
+	}
+	next := newModel(m.store.Path())
+	next.showOutput(featureOutput())
+	if verify.Status(next.out.Results[3], verify.PHP) != verify.Patched {
+		t.Error("sign-off should carry over to a later scan")
+	}
+
+	// Export.
+	m = typeKeys(m, "e")
+	for _, ext := range []string{".md", ".csv"} {
+		p := filepath.Join(m.cfg.OutDir, "ctz-worklist"+ext)
+		st, err := os.Stat(p)
+		if err != nil || st.Mode().Perm() != 0o600 {
+			t.Errorf("%s: %v", p, err)
+		}
+	}
+	md, _ := os.ReadFile(filepath.Join(m.cfg.OutDir, "ctz-worklist.md"))
+	if !strings.Contains(string(md), "- [x] **d.example.com**: PHP 8.2.10, patched") {
+		t.Errorf("exported worklist:\n%s", md)
+	}
+
+	// Marking it vulnerable turns it red and reopens it; clearing resets it.
+	m = typeKeys(m, "vx")
+	m = press(m, tea.KeyEsc)
+	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "✗ PHP 8.2.10 VULNERABLE") {
+		t.Errorf("vulnerable badge missing:\n%s", v)
+	}
+	m = typeKeys(m, "vu")
+	m = press(m, tea.KeyEsc)
+	if r, _ := m.selected(); len(r.Verification) != 0 {
+		t.Errorf("u should clear the sign-off: %+v", r.Verification)
+	}
+}
+
+func TestOpenSavedResults(t *testing.T) {
+	dir := t.TempDir()
+	path, err := report.Save(featureOutput(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newModel("")
+	if err := m.openSaved(path); err != nil {
+		t.Fatal(err)
+	}
+	if m.phase != phaseResults || len(m.out.Results) != 4 || listedNames(m) != "a,b,c,d" {
+		t.Errorf("opened results: phase=%v targets=%d", m.phase, len(m.out.Results))
+	}
+	if err := m.openSaved(filepath.Join(dir, "missing.json")); err == nil {
+		t.Error("a missing file should be an error")
+	}
+
+	// From the form, ctrl+o opens the file in the output directory.
+	f := newModel("")
+	f.showDeps = false
+	_, od := fieldByLabel(t, f.form, "Output directory")
+	od.input.SetValue(dir)
+	next, _ := f.Update(tea.KeyMsg{Type: tea.KeyCtrlO})
+	if got := next.(Model); got.phase != phaseResults || got.out == nil {
+		t.Errorf("ctrl+o should open the saved file: phase=%v err=%q", got.phase, got.form.err)
+	}
+	od.input.SetValue(t.TempDir())
+	next, _ = f.Update(tea.KeyMsg{Type: tea.KeyCtrlO})
+	if got := next.(Model); got.phase != phaseForm || !strings.Contains(got.form.err, "cannot open saved results") {
+		t.Errorf("a missing file should be reported on the form: %q", got.form.err)
+	}
+}
+
+func TestProgressWithSeveralTargets(t *testing.T) {
+	m := newModel("")
+	m.showDeps = false
+	m.phase, m.stages = phaseRunning, map[string]stageInfo{}
+	m.events = make(chan tea.Msg, 16)
+	send := func(e runner.Event) {
+		next, _ := m.Update(eventMsg(e))
+		m = next.(Model)
+	}
+	send(runner.Event{Index: 1, Total: 3, Target: "a.example.com"})
+	send(runner.Event{Index: 2, Total: 3, Target: "b.example.com"})
+	send(runner.Event{Target: "b.example.com", Stage: runner.Stages[1], Partial: &model.TargetResult{Target: "b.example.com"}})
+	v := ansi.ReplaceAllString(m.View(), "")
+	if !strings.Contains(v, "Testing 2 targets at once (0/3 done)") || !strings.Contains(v, "b.example.com  "+runner.Stages[1]) || !strings.Contains(v, "a.example.com  starting") {
+		t.Errorf("progress with two active targets:\n%s", v)
+	}
+	done := model.TargetResult{Target: "b.example.com", Resolved: true, Connected: true}
+	send(runner.Event{Target: "b.example.com", Done: &done})
+	send(runner.Event{Target: "b.example.com", Finished: true})
+	if len(m.active) != 1 || m.active[0] != "a.example.com" || m.finished != 1 || len(m.out.Results) != 1 {
+		t.Errorf("after one finished: active=%v finished=%d", m.active, m.finished)
+	}
+	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "Testing a.example.com (1/3 done)") {
+		t.Errorf("single active target:\n%s", v)
+	}
+	// A target left out of the results still counts as finished.
+	send(runner.Event{Target: "a.example.com", Finished: true})
+	if len(m.active) != 0 || m.finished != 2 {
+		t.Errorf("active=%v finished=%d", m.active, m.finished)
+	}
+	// Results arriving out of order are listed by name.
+	early := model.TargetResult{Target: "0.example.com", Resolved: true}
+	send(runner.Event{Target: early.Target, Done: &early})
+	if m.out.Results[0].Target != "0.example.com" {
+		t.Errorf("results should stay sorted: %s first", m.out.Results[0].Target)
+	}
+}
+
+// The whole results screen must fit the terminal, at any width, with and
+// without the search box.
+func TestResultsScreenFitsTerminal(t *testing.T) {
+	for _, size := range [][2]int{{80, 24}, {100, 30}, {140, 40}, {200, 50}} {
+		m := featureModel(t)
+		next, _ := m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+		m = next.(Model)
+		for name, mm := range map[string]Model{"plain": m, "searching": typeKeys(m, "/"), "status": typeKeys(m, "v")} {
+			lines := strings.Split(mm.View(), "\n")
+			if len(lines) > size[1] {
+				t.Errorf("%dx%d %s: view is %d rows tall", size[0], size[1], name, len(lines))
+			}
+			for _, l := range lines {
+				if w := lipgloss.Width(l); w > size[0] {
+					t.Errorf("%dx%d %s: a row is %d columns wide: %q", size[0], size[1], name, w, ansi.ReplaceAllString(l, ""))
+					break
+				}
+			}
+		}
+	}
+}
+
+func TestLiveScanTimingAndTitle(t *testing.T) {
+	for d, want := range map[time.Duration]string{45 * time.Second: "45s", 185 * time.Second: "3m05s", 3725 * time.Second: "1h02m"} {
+		if got := clock(d); got != want {
+			t.Errorf("clock(%v) = %q, want %q", d, got, want)
+		}
+	}
+
+	clockNow := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	m := newModel("")
+	m.showDeps = false
+	m.now = func() time.Time { return clockNow }
+	m.phase, m.stages, m.started = phaseRunning, map[string]stageInfo{}, clockNow
+	m.events = make(chan tea.Msg, 16)
+	var cmds []tea.Cmd
+	send := func(e runner.Event) {
+		next, c := m.Update(eventMsg(e))
+		m = next.(Model)
+		cmds = append(cmds, c)
+	}
+
+	clockNow = clockNow.Add(20 * time.Second) // enumeration took 20s
+	if got := m.timing(); got != "elapsed 20s" {
+		t.Errorf("before any target: %q", got)
+	}
+	send(runner.Event{Index: 1, Total: 10, Target: "a.example.com"})
+	clockNow = clockNow.Add(60 * time.Second)
+	send(runner.Event{Target: "a.example.com", Finished: true})
+	// One target per minute, nine left.
+	if got := m.timing(); got != "elapsed 1m20s · about 9 min left" {
+		t.Errorf("after one of ten: %q", got)
+	}
+	if !strings.Contains(ansi.ReplaceAllString(m.View(), ""), "elapsed 1m20s · about 9 min left") {
+		t.Error("the running view should show the timing")
+	}
+	if got := m.bar.Percent(); got != 0.1 {
+		t.Errorf("bar target = %v, want 0.1", got)
+	}
+	// The Finished update batches the window title with the bar animation.
+	if !hasWindowTitle(cmds[len(cmds)-1], "ctz 1/10") {
+		t.Error("window title should show progress")
+	}
+
+	for i := 0; i < 9; i++ {
+		send(runner.Event{Target: "x", Finished: true})
+	}
+	if got := m.timing(); strings.Contains(got, "left") {
+		t.Errorf("no estimate once every target is done: %q", got)
+	}
+
+	// The bar animates: a frame message moves it and asks for the next frame.
+	frame := m.bar.SetPercent(0.5)()
+	next, c := m.Update(frame)
+	if _, ok := frame.(progress.FrameMsg); !ok || c == nil || next.(Model).bar.Percent() != 0.5 {
+		t.Errorf("progress frames should be handled while running: %T", frame)
+	}
+
+	clockNow = clockNow.Add(100 * time.Second)
+	m.cancel = func() {}
+	next, c = m.Update(doneMsg{out: featureOutput(), raw: featureOutput()})
+	got := next.(Model)
+	if got.took != 180*time.Second || !strings.Contains(ansi.ReplaceAllString(got.status, ""), "scan finished in 3m00s") {
+		t.Errorf("finish: took=%v status=%q", got.took, got.status)
+	}
+	if !hasWindowTitle(c, "ctz · done · 4 targets") {
+		t.Error("window title should say the scan is done")
+	}
+}
+
+// hasWindowTitle runs a command (and the commands of a batch) looking for a
+// window-title message with the given text.
+func hasWindowTitle(c tea.Cmd, want string) bool {
+	if c == nil {
+		return false
+	}
+	done := make(chan tea.Msg, 1)
+	go func() { done <- c() }()
+	var msg tea.Msg
+	select {
+	case msg = <-done:
+	case <-time.After(200 * time.Millisecond): // a command that waits for scan events
+		return false
+	}
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		for _, sub := range batch {
+			if hasWindowTitle(sub, want) {
+				return true
+			}
+		}
+		return false
+	}
+	return fmt.Sprintf("%v", msg) == want
+}

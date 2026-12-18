@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -45,6 +46,33 @@ func Save(out *model.Output, dir string) (string, error) {
 		return path, err
 	}
 	return path, os.Chmod(path, 0o600)
+}
+
+// maxLoadBytes caps the size of a results file Load will read.
+const maxLoadBytes = 256 << 20
+
+// Load reads a results file written by Save (or redirected from stdout).
+func Load(path string) (*model.Output, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxLoadBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxLoadBytes {
+		return nil, fmt.Errorf("%s is larger than %d MiB", path, maxLoadBytes>>20)
+	}
+	var out model.Output
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, fmt.Errorf("%s is not a ctz results file: %w", path, err)
+	}
+	if out.ToolMetadata.SchemaVersion == "" || out.Results == nil {
+		return nil, fmt.Errorf("%s is not a ctz results file", path)
+	}
+	return &out, nil
 }
 
 const (

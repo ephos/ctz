@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -68,6 +69,12 @@ func TestRunEndToEnd(t *testing.T) {
 	if !res.Resolved || !res.Connected || len(res.HTTP.Endpoints) != 1 {
 		t.Fatalf("unexpected result: %+v", res)
 	}
+	if res.WebServer == nil || *res.WebServer != "Go 1" { // no Server header, so nmap's product
+		t.Errorf("web_server = %v", res.WebServer)
+	}
+	if out.ToolMetadata.ExcludedTargets != nil {
+		t.Error("excluded_targets should be absent without --connected-only")
+	}
 	ep := res.HTTP.Endpoints[0]
 	if !ep.Reachable || len(ep.PHPCVEFindings) != 2 {
 		t.Errorf("endpoint: %+v", ep)
@@ -107,6 +114,22 @@ func TestRunEndToEnd(t *testing.T) {
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(data, &m); err != nil {
 		t.Fatal(err)
+	}
+	// A full result (HTTP evidence, nuclei, hints) survives save and load.
+	path, err := report.Save(out, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := report.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Key order inside free-form objects (hint evidence, raw tool output) is
+	// not kept, so compare the content rather than the bytes.
+	again, _ := report.JSON(loaded)
+	var before, after any
+	if json.Unmarshal(data, &before) != nil || json.Unmarshal(again, &after) != nil || !reflect.DeepEqual(before, after) {
+		t.Error("loaded results differ from saved ones")
 	}
 	for _, k := range []string{"domain", "source_ip", "run_datetime", "results", "nuclei", "zap", "prioritization_hints", "tool_metadata"} {
 		if _, ok := m[k]; !ok {
@@ -205,5 +228,138 @@ func TestRunNemesIIS(t *testing.T) {
 	data, _ := report.JSON(out)
 	if !found || !strings.Contains(string(data), `"assessment": "iis_detected"`) || !strings.Contains(string(data), `"nemesiis": true`) {
 		t.Errorf("NemesIIS result missing from output:\n%s", data)
+	}
+}
+
+func TestRunConnectedOnly(t *testing.T) {
+	// nmap reports the host with no open ports, and port 1 is closed for the
+	// connect probe, so localhost resolves but is not connected.
+	exec := func(ctx context.Context, name string, args ...string) (execx.Result, error) {
+		for i, a := range args {
+			if a == "-o" && name == "subfinder" {
+				return execx.Result{}, os.WriteFile(args[i+1], []byte("localhost\n"), 0o600)
+			}
+			if a == "-oX" {
+				return execx.Result{}, os.WriteFile(args[i+1], []byte(`<nmaprun><host><ports></ports></host></nmaprun>`), 0o600)
+			}
+		}
+		return execx.Result{}, fmt.Errorf("unexpected command %s", name)
+	}
+	run := func(only bool) (int, *int, int, []byte) {
+		cfg := config.Default()
+		cfg.Domain, cfg.Ports, cfg.ConnectedOnly = "localhost", "1", only
+		if err := cfg.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		done := 0
+		r := &Runner{Cfg: cfg, Exec: exec, Emit: func(e Event) {
+			if e.Done != nil {
+				done++
+			}
+		}}
+		out, err := r.Run(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := report.JSON(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(out.Results), out.ToolMetadata.ExcludedTargets, done, data
+	}
+
+	n, excluded, done, data := run(false)
+	if n != 1 || excluded != nil || done != 1 {
+		t.Errorf("default: results=%d excluded=%v done events=%d", n, excluded, done)
+	}
+	if !strings.Contains(string(data), `"connected": false`) || !strings.Contains(string(data), `"web_server": null`) || !strings.Contains(string(data), `"connected_only": false`) {
+		t.Errorf("default JSON should list the unconnected target:\n%s", data)
+	}
+
+	n, excluded, done, data = run(true)
+	if n != 0 || excluded == nil || *excluded != 1 || done != 0 {
+		t.Errorf("connected only: results=%d excluded=%v done events=%d", n, excluded, done)
+	}
+	if !strings.Contains(string(data), `"results": []`) || !strings.Contains(string(data), `"excluded_targets": 1`) || !strings.Contains(string(data), `"connected_only": true`) {
+		t.Errorf("connected-only JSON:\n%s", data)
+	}
+}
+
+func TestRunConcurrentTargets(t *testing.T) {
+	const hosts = 9
+	exec := func(ctx context.Context, name string, args ...string) (execx.Result, error) {
+		for i, a := range args {
+			if a == "-o" && name == "subfinder" {
+				var b strings.Builder
+				for h := 0; h < hosts; h++ {
+					fmt.Fprintf(&b, "h%d.scan.test\n", h)
+				}
+				return execx.Result{}, os.WriteFile(args[i+1], []byte(b.String()), 0o600)
+			}
+			if a == "-oX" {
+				xml := `<nmaprun><host><ports><port protocol="tcp" portid="22"><state state="open"/><service name="ssh" product="OpenSSH" version="9.6"/></port></ports></host></nmaprun>`
+				return execx.Result{}, os.WriteFile(args[i+1], []byte(xml), 0o600)
+			}
+		}
+		return execx.Result{}, fmt.Errorf("unexpected command %s", name)
+	}
+	cfg := config.Default()
+	cfg.Domain, cfg.Ports, cfg.Concurrency, cfg.ServiceVersion = "scan.test", "22", 4, true
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	var started, finished, done, maxIndex int
+	r := &Runner{Cfg: cfg, Exec: exec,
+		Resolve: func(context.Context, string) string { return "192.0.2.1" },
+		// Not synchronized on purpose: the runner must deliver events one at a time.
+		Emit: func(e Event) {
+			switch {
+			case e.Total > 0:
+				started++
+				maxIndex = max(maxIndex, e.Index)
+			case e.Finished:
+				finished++
+			case e.Done != nil:
+				done++
+			}
+		}}
+	out, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := hosts + 1 // the zone itself is a target too
+	if len(out.Results) != want || started != want || finished != want || done != want || maxIndex != want {
+		t.Errorf("results=%d started=%d finished=%d done=%d maxIndex=%d, want %d each", len(out.Results), started, finished, done, maxIndex, want)
+	}
+	for i := 1; i < len(out.Results); i++ {
+		if out.Results[i-1].Target >= out.Results[i].Target {
+			t.Errorf("results not sorted by target: %s before %s", out.Results[i-1].Target, out.Results[i].Target)
+		}
+	}
+	if len(out.PrioritizationHint) != 2*want { // exposed SSH and its version, per target
+		t.Errorf("hints = %d, want %d", len(out.PrioritizationHint), 2*want)
+	}
+	if out.ToolMetadata.Options.Concurrency != 4 {
+		t.Errorf("concurrency option = %d", out.ToolMetadata.Options.Concurrency)
+	}
+
+	// A saved run loads back to the same document.
+	data, _ := report.JSON(out)
+	path, err := report.Save(out, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := report.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, _ := report.JSON(loaded)
+	if string(again) != string(data) {
+		t.Error("loaded results do not match what was saved")
+	}
+	bad := path + ".bad"
+	os.WriteFile(bad, []byte(`{"hello": 1}`), 0o600)
+	if _, err := report.Load(bad); err == nil {
+		t.Error("Load accepted a file that is not a ctz result")
 	}
 }

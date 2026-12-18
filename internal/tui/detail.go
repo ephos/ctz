@@ -59,6 +59,8 @@ func renderDetail(out *model.Output, r model.TargetResult, tab, width int) strin
 		return renderHTTP(r)
 	case 4:
 		return renderHints(out, r)
+	case 5:
+		return renderWorklist(out, r.Target, width)
 	}
 	return renderOverview(r, nseRunFromOutput(out), width)
 }
@@ -76,6 +78,9 @@ func renderOverview(r model.TargetResult, nr nseRun, width int) string {
 		conn = styleGood.Render("connected")
 	}
 	kv(&b, "Status", conn)
+	if r.WebServer != nil {
+		kv(&b, "Web server", *r.WebServer)
+	}
 	for _, e := range r.ScanErrors {
 		kv(&b, "Scan issue", styleWarn.Render(e))
 	}
@@ -89,6 +94,9 @@ func renderOverview(r model.TargetResult, nr nseRun, width int) string {
 			w = strings.Join(r.WAF.Products, ", ")
 		}
 		kv(&b, "WAF", w)
+	}
+	for _, l := range signOffLines(r) {
+		kv(&b, "Signed off", l)
 	}
 	if v := phpSummary(r); v != "" {
 		kv(&b, "PHP", v)
@@ -223,7 +231,7 @@ func phpSummary(r model.TargetResult) string {
 	case !st.checked:
 		return ""
 	case len(st.cves) > 0:
-		return styleBad.Render("PHP "+st.version+" potentially affected by "+strings.Join(st.cves, ", ")) +
+		return styleWarn.Render("PHP "+st.version+" potentially affected by "+strings.Join(st.cves, ", ")) +
 			styleSubtle.Render(" (banner only)")
 	case st.version != "":
 		return "PHP " + st.version + styleSubtle.Render(" (banner; not in the flagged range)")
@@ -259,7 +267,7 @@ func nodeSummary(r model.TargetResult) string {
 	assessment, version := nodeInfo(r)
 	switch assessment {
 	case httpev.NodeAffected:
-		return styleBad.Render("Node.js "+version+" potentially affected by "+httpev.Node2ShellCVE) + styleSubtle.Render(" (banner only)")
+		return styleWarn.Render("Node.js "+version+" potentially affected by "+httpev.Node2ShellCVE) + styleSubtle.Render(" (banner only)")
 	case httpev.NodePatched:
 		return "Node.js " + version + styleSubtle.Render(" (banner; has the "+httpev.Node2ShellCVE+" fix)")
 	case httpev.NodeUnmapped:
@@ -304,9 +312,9 @@ func iisSummary(r model.TargetResult) string {
 	}
 	switch assessment {
 	case httpev.IISAspNet:
-		return styleBad.Render("ASP.NET found: verify "+httpev.NemesIISCVE+" patch") + note
+		return styleWarn.Render("ASP.NET found: verify "+httpev.NemesIISCVE+" patch") + note
 	case httpev.IISDetected:
-		return styleBad.Render("IIS found: verify "+httpev.NemesIISCVE+" patch") + note
+		return styleWarn.Render("IIS found: verify "+httpev.NemesIISCVE+" patch") + note
 	case httpev.IISHTTPSys:
 		return styleWarn.Render("HTTP.sys found: verify "+httpev.NemesIISCVE+" patch") + note
 	case httpev.IISInconclusive:

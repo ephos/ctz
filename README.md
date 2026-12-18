@@ -48,6 +48,20 @@ ctz -d example.com -p 22,80,443 -oj -od ./results
 
 Differences from the script:
 
+- `--concurrency N` scans up to N targets at the same time (1 to 32). The
+  default is 1, like the script; the TUI defaults to 4. `--rate-delay` still
+  applies within each target.
+- `--connected-only` (`-co`) leaves targets that did not resolve, or that have
+  no open ports, out of `results` on stdout and in the saved file.
+  `tool_metadata.excluded_targets` says how many were left out. The TUI has the
+  same option as **Connected targets only**, and its results header shows the
+  count.
+- Every target has a `web_server` field next to `connected`: the web server
+  software and version it discloses, for example `"nginx/1.24.0"`. It is the
+  `Server` header of each HTTP(S) port (needs `--http-evidence`), or nmap's
+  product and version when there is no header (needs `--service-version`).
+  Different servers on different ports are joined with `, `; it is `null` when
+  none was identified. The TUI shows it on the Summary and Overview tabs.
 - Progress goes to stderr and JSON to stdout, as before, but console JSON is
   colorized only when stdout is a terminal (piping gives plain JSON).
 - The default vhost wordlist and a 1,200-entry DNS brute-force wordlist are
@@ -182,6 +196,8 @@ Defaults:
 | Option | Default |
 | --- | --- |
 | Service versions, HTTP evidence, Save JSON | on |
+| Connected targets only | off |
+| Concurrency | 4 |
 | WAF detection | on if `wafw00f` is installed |
 | Registration (RDAP/whois) | on if `whois` is installed |
 | DNS wordlist | `default` (embedded list, enables `dnsx` brute-force) if `dnsx` is installed, else empty |
@@ -192,28 +208,76 @@ Options that need an extra tool start off unless the tool is present, so a
 default run never stops on a missing dependency. NSE stays off because it is the
 slowest option.
 
+### While a scan runs
+
+The progress bar moves as targets finish, with the elapsed time and, once the
+first target is done, an estimate of the time left. The terminal's window title
+shows the count (`ctz 12/40`), so a long scan can be watched from another tab.
+With a concurrency above 1, each target in progress is listed with its current
+step. `tab` reviews finished targets; `esc` cancels.
+
 ### Results
 
 | Key | Action |
 | --- | --- |
 | `↑/↓` or `j/k` | select target |
-| `←/→`, `h/l`, `1`–`5` | switch tab |
-| `pgup/pgdn` | scroll the detail pane |
+| `←/→`, `h/l`, `1`–`6` | switch tab |
+| `pgup/pgdn` | scroll the detail pane; when the detail fits, page the target list |
 | `[` / `]` | narrow / widen the target list |
+| `/` | search targets by name, address, web server or open port; `enter` keeps the filter, `esc` clears it |
+| `f` | list only flagged targets: a high or critical finding, or something still to verify |
+| `c` | hide targets that did not resolve or have no open ports |
+| `o` | sort by worst finding instead of by name |
+| `v` | sign off a finding on the selected target (see below) |
+| `e` | export the worklist to `ctz-worklist.md` and `ctz-worklist.csv` in the output directory |
 | `s` | save JSON |
 | `n` | new scan |
 | `d` | dependency check |
 | `q` | quit |
 
 Long target names are truncated with `…` rather than wrapped; widen the list
-with `]` to see more.
+with `]` to see more. The header shows which filters are on and how many
+targets they leave.
+
+#### Findings that need checking on the server
+
+The PHP, Node2Shell and NemesIIS checks read banners. They can say "this server
+may be affected" but not whether it is patched, so the TUI treats them as
+questions rather than alarms:
+
+| State | Badge | How it gets there |
+| --- | --- | --- |
+| to verify | amber `? VERIFY PHP 8.2.10` | the scan flagged it |
+| patched | green `✓ PHP 8.2.10 PATCHED` | `v`, then `p` |
+| accepted | grey `PHP 8.2.10 ACCEPTED` | `v`, then `a` (risk accepted or not applicable) |
+| vulnerable | red `✗ PHP 8.2.10 VULNERABLE` | `v`, then `x` |
+
+`v` opens a popup for the selected target that also says what to run on the
+server to settle each item; `u` clears a sign-off. A target with something
+still open has a `?` in the list.
+
+Sign-offs are stored in `verified.json` in your configuration directory
+(`~/.config/ctz/` on Linux) and applied to later scans, in the TUI and on the
+command line, as a `verification` list on the target in the JSON. A sign-off
+holds only while the scan keeps seeing the same thing: if the PHP version or
+the IIS assessment changes, the item goes back to "to verify".
+
+The **Worklist** tab (`6`) lists every item across all targets, open ones first
+with the steps to verify them. `e` exports it as a Markdown checklist and a CSV.
+
+#### Opening saved results
+
+`ctz tui --open path/to/connectivity-results.json` shows a saved scan without
+rescanning. On the form, `ctrl+o` opens the file in the output directory when
+no scan has run in this session.
 
 The first tab, **Summary**, is an at-a-glance view for the selected target. It
 exists only in the TUI and is not part of the JSON output. From top to bottom:
 
 - a badge row: connected or not, certificate state (valid / needs attention /
-  expired), WAF, the PHP banner version (red if flagged for the tracked CVEs),
-  and finding counts by severity
+  expired), WAF, the PHP banner version, one badge per finding that needs
+  checking on the server (amber until signed off), and finding counts by
+  severity
 - **Open ports** as chips; ports flagged by the exposure hints (RDP, SMB,
   databases and so on) are coloured amber or red
 - **TLS** per certificate: subject, issuer, a lifetime gauge with days left or

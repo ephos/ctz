@@ -5,10 +5,13 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/progress"
 	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -20,6 +23,7 @@ import (
 	"ctz/internal/report"
 	"ctz/internal/runner"
 	"ctz/internal/sanitize"
+	"ctz/internal/verify"
 )
 
 type phase int
@@ -56,9 +60,13 @@ type Model struct {
 	log      []string
 	index    int
 	total    int
-	current  string
-	stage    string
-	partial  *model.TargetResult
+	finished int                  // targets whose scan has ended
+	started  time.Time            // when the scan was started
+	firstAt  time.Time            // when the first target started; zero until then
+	took     time.Duration        // how long the last finished scan ran
+	now      func() time.Time     // clock; replaced in tests
+	active   []string             // targets being scanned now, oldest first
+	stages   map[string]stageInfo // progress of each active target
 	events   chan tea.Msg
 	cancel   context.CancelFunc
 	startMsg string
@@ -68,25 +76,57 @@ type Model struct {
 	raw    *model.Output // unsanitized copy of out, for saving
 	browse bool          // reviewing finished targets while the scan is still running
 	live   bool          // out holds an unfinished scan (running, cancelled or failed)
-	cursor int
+	cursor int           // index into view
 	tab    int
-	detail viewport.Model
-	status string
+	// view lists the targets shown, as indexes into out.Results, after the
+	// search, filters and sort order are applied.
+	view       []int
+	viewOut    *model.Output // the results view was computed from
+	viewLen    int           // and how many targets they held then
+	search     textinput.Model
+	searching  bool // the search box has the keyboard
+	flagged    bool // list only targets with a high finding or an open item
+	hideDown   bool // hide targets that did not resolve or have no open ports
+	bySeverity bool // order by worst finding instead of by name
+	store      *verify.Store
+	picker     *picker // sign-off popup, when open
+	detail     viewport.Model
+	status     string
 
 	// dependency popup
 	deps     []config.Dependency
 	showDeps bool
 }
 
-var tabNames = []string{"Summary", "Overview", "TLS", "HTTP", "Hints"}
+var tabNames = []string{"Summary", "Overview", "TLS", "HTTP", "Hints", "Worklist"}
 
-// New returns the initial model.
-func New() Model {
+// stageInfo is how far the scan of one target has got.
+type stageInfo struct {
+	stage   string
+	partial *model.TargetResult
+}
+
+// New returns the initial model, with sign-offs kept in the user's
+// configuration directory.
+func New() Model { return newModel(verify.DefaultPath()) }
+
+// newModel returns the initial model with sign-offs stored at storePath
+// ("" keeps them in memory only).
+func newModel(storePath string) Model {
 	sp := spinner.New(spinner.WithSpinner(spinner.Dot))
 	sp.Style = styleAccent
+	search := textinput.New()
+	search.Prompt = "/"
+	search.Placeholder = "name, address, web server or port"
+	search.CharLimit = 80
+	store, storeErr := verify.OpenStore(storePath)
 	m := Model{
 		form: newForm(), spin: sp, bar: progress.New(progress.WithDefaultGradient()),
-		detail: viewport.New(60, 20), width: 100, height: 30,
+		detail: viewport.New(60, 20), width: 100, height: 30, search: search, store: store,
+		now: time.Now,
+	}
+	if storeErr != nil {
+		m.form.err = "sign-offs not loaded from " + storePath + ": " + storeErr.Error()
 	}
 	m.refreshDeps()
 	// Warn immediately when a tool every scan needs is missing.
@@ -101,9 +141,17 @@ func (m *Model) refreshDeps() {
 	m.deps = cfg.DependencyReport(exec.LookPath)
 }
 
-// Run starts the TUI.
-func Run() error {
-	_, err := tea.NewProgram(New(), tea.WithAltScreen()).Run()
+// Run starts the TUI. A non-empty open is a saved results file to show
+// instead of the scan form.
+func Run(open string) error {
+	m := New()
+	if open != "" {
+		if err := m.openSaved(open); err != nil {
+			return err
+		}
+		m.showDeps = false
+	}
+	_, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
 	return err
 }
 
@@ -119,10 +167,12 @@ func (m Model) startScan(cfg config.Config) (Model, tea.Cmd) {
 	}
 	m.cfg = cfg
 	m.phase = phaseRunning
-	m.log, m.index, m.total, m.current, m.status = nil, 0, 0, "", ""
-	m.stage, m.partial = "", nil
+	m.log, m.index, m.total, m.finished, m.status = nil, 0, 0, 0, ""
+	m.active, m.stages = nil, map[string]stageInfo{}
+	m.started, m.firstAt, m.took = m.now(), time.Time{}, 0
+	barReset := m.bar.SetPercent(0)
 	m.out, m.raw, m.browse, m.live = nil, nil, false, false
-	m.out, m.raw, m.browse, m.live = nil, nil, false, false
+	m.view, m.cursor, m.picker, m.searching = nil, 0, nil, false
 	m.events = make(chan tea.Msg, 256)
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
@@ -134,7 +184,7 @@ func (m Model) startScan(cfg config.Config) (Model, tea.Cmd) {
 		out, err := r.Run(ctx)
 		ch <- doneMsg{out: sanitize.Deep(out), raw: out, err: err}
 	}()
-	return m, tea.Batch(m.spin.Tick, waitForEvent(ch))
+	return m, tea.Batch(m.spin.Tick, waitForEvent(ch), barReset, tea.SetWindowTitle("ctz · scanning"))
 }
 
 func waitForEvent(ch chan tea.Msg) tea.Cmd {
@@ -165,6 +215,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if m.picker != nil {
+			return m.updatePicker(msg)
+		}
+		if m.searching {
+			return m.updateSearch(msg)
+		}
 		if msg.String() == "ctrl+d" || (m.phase == phaseResults && msg.String() == "d") {
 			m.refreshDeps()
 			m.showDeps = true
@@ -189,8 +245,15 @@ func (m Model) updateForm(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+o":
 			if m.out != nil {
 				m.phase, m.cursor = phaseResults, 0
+				m.rebuildView()
 				m.resizeDetail()
 				m.refreshDetail()
+				return m, nil
+			}
+			// No results from this session: open the saved file instead.
+			path := savedPath(m.form.lenientConfig())
+			if err := m.openSaved(path); err != nil {
+				m.form.err = "cannot open saved results: " + err.Error()
 			}
 			return m, nil
 		}
@@ -217,6 +280,10 @@ func (m Model) updateRunning(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var c tea.Cmd
 		m.spin, c = m.spin.Update(msg)
 		return m, c
+	case progress.FrameMsg: // one step of the bar's animation
+		pm, c := m.bar.Update(msg)
+		m.bar = pm.(progress.Model)
+		return m, c
 	case tea.KeyMsg:
 		if m.browse {
 			switch msg.String() {
@@ -236,6 +303,7 @@ func (m Model) updateRunning(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "tab":
 			if m.out != nil && len(m.out.Results) > 0 {
 				m.browse = true
+				m.rebuildView()
 				m.resizeDetail()
 				m.refreshDetail()
 			}
@@ -247,23 +315,45 @@ func (m Model) updateRunning(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.out = &model.Output{}
 				m.live = true
 			}
+			m.store.Apply(msg.Done)
 			m.out.Results = append(m.out.Results, *msg.Done)
+			// Targets finish in any order when several are scanned at once.
+			sort.SliceStable(m.out.Results, func(i, j int) bool { return m.out.Results[i].Target < m.out.Results[j].Target })
 			m.out.PrioritizationHint = msg.Hints
+			m.rebuildView()
 			if m.browse {
 				m.resizeDetail()
-				// keep the viewport where the user is reading
-				y := m.detail.YOffset
-				m.refreshDetail()
-				m.detail.SetYOffset(y)
+				m.refreshDetailKeepScroll() // keep the viewport where the user is reading
 			}
 			return m, waitForEvent(m.events)
 		}
+		if msg.Finished {
+			m.finished++
+			delete(m.stages, msg.Target)
+			for i, t := range m.active {
+				if t == msg.Target {
+					m.active = append(m.active[:i:i], m.active[i+1:]...)
+					break
+				}
+			}
+			// Glide the bar to the new position and show progress in the
+			// terminal's title, so it can be watched from another tab.
+			return m, tea.Batch(waitForEvent(m.events),
+				m.bar.SetPercent(float64(m.finished)/float64(max(1, m.total))),
+				tea.SetWindowTitle(fmt.Sprintf("ctz %d/%d", m.finished, m.total)))
+		}
 		if msg.Total > 0 {
-			m.index, m.total, m.current = msg.Index, msg.Total, msg.Target
-			m.stage, m.partial = "", nil
+			if m.firstAt.IsZero() {
+				m.firstAt = m.now()
+			}
+			m.index, m.total = max(m.index, msg.Index), msg.Total
+			m.active = append(m.active, msg.Target)
+			m.stages[msg.Target] = stageInfo{}
 		}
 		if msg.Stage != "" {
-			m.stage, m.partial = msg.Stage, msg.Partial
+			if _, ok := m.stages[msg.Target]; ok {
+				m.stages[msg.Target] = stageInfo{stage: msg.Stage, partial: msg.Partial}
+			}
 			return m, waitForEvent(m.events)
 		}
 		prefix := styleGood.Render("[+]")
@@ -283,13 +373,20 @@ func (m Model) updateRunning(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.out, m.raw, m.live, m.browse = msg.out, msg.raw, false, false
+		m.store.ApplyAll(m.out)
+		m.store.ApplyAll(m.raw)
 		m.phase, m.cursor, m.tab = phaseResults, 0, 0
+		m.view = nil
+		m.rebuildView()
 		m.resizeDetail()
 		m.refreshDetail()
+		m.took = m.now().Sub(m.started)
+		m.status = ""
 		if m.cfg.OutJSON {
 			m.save()
 		}
-		return m, nil
+		m.status = strings.TrimSpace(styleGood.Render("scan finished in "+clock(m.took)) + "  " + m.status)
+		return m, tea.SetWindowTitle(fmt.Sprintf("ctz · done · %d targets", len(m.out.Results)))
 	}
 	return m, nil
 }
@@ -339,8 +436,26 @@ func (m *Model) navigate(msg tea.Msg) tea.Cmd {
 	if !ok || m.out == nil {
 		return nil
 	}
-	n := len(m.out.Results)
+	n := len(m.listed())
 	switch k.String() {
+	case "/":
+		m.searching = true
+		m.resizeDetail() // the search box takes a row
+		m.refreshDetailKeepScroll()
+		return m.search.Focus()
+	case "f":
+		m.flagged = !m.flagged
+		m.afterFilterChange()
+	case "c":
+		m.hideDown = !m.hideDown
+		m.afterFilterChange()
+	case "o":
+		m.bySeverity = !m.bySeverity
+		m.afterFilterChange()
+	case "v":
+		m.openPicker()
+	case "e":
+		m.exportWorklist()
 	case "up", "k":
 		if m.cursor > 0 {
 			m.cursor--
@@ -357,7 +472,24 @@ func (m *Model) navigate(msg tea.Msg) tea.Cmd {
 	case "shift+tab", "left", "h":
 		m.tab = (m.tab + len(tabNames) - 1) % len(tabNames)
 		m.refreshDetail()
-	case "1", "2", "3", "4", "5":
+	case "pgdown", "pgup":
+		// Scroll the detail pane while it has more to show. When the whole
+		// detail already fits, page through the target list instead, so the
+		// keys always do something visible.
+		if m.detailScrolls() {
+			var c tea.Cmd
+			m.detail, c = m.detail.Update(msg)
+			return c
+		}
+		step := m.listRows()
+		if k.String() == "pgup" {
+			step = -step
+		}
+		if to := min(max(m.cursor+step, 0), n-1); to != m.cursor {
+			m.cursor = to
+			m.refreshDetail()
+		}
+	case "1", "2", "3", "4", "5", "6":
 		m.tab = int(k.String()[0] - '1')
 		m.refreshDetail()
 	case "[", "]":
@@ -380,6 +512,28 @@ func (m *Model) navigate(msg tea.Msg) tea.Cmd {
 	return nil
 }
 
+// detailScrolls reports whether the detail pane holds more lines than it shows.
+func (m *Model) detailScrolls() bool {
+	return m.detail.TotalLineCount() > m.detail.Height
+}
+
+// listRows is how many targets the list pane shows at once.
+func (m *Model) listRows() int { return max(3, m.height-9-m.extraRows()) }
+
+// extraRows is how many rows the search box takes below the panes.
+func (m *Model) extraRows() int {
+	if m.searching {
+		return 1
+	}
+	return 0
+}
+
+// helpLine renders key help clipped to the terminal width, so a narrow
+// terminal cannot wrap it and push the panes off screen.
+func (m Model) helpLine(s string) string {
+	return styleHelp.Render(xansi.Truncate(s, max(20, m.width-1), "…"))
+}
+
 // listStep is how many columns [ and ] move the list/detail divider.
 const listStep = 4
 
@@ -397,7 +551,7 @@ func (m *Model) listWidth() int {
 func (m *Model) resizeDetail() {
 	// The pane pads one column each side; the viewport fills what is inside.
 	m.detail.Width = max(20, m.width-m.listWidth()-8) - 2
-	m.detail.Height = max(5, m.height-9)
+	m.detail.Height = max(5, m.height-10-m.extraRows())
 }
 
 func (m *Model) refreshDetail() {
@@ -405,7 +559,17 @@ func (m *Model) refreshDetail() {
 		m.detail.SetContent("No targets.")
 		return
 	}
-	m.detail.SetContent(renderDetail(m.out, m.out.Results[m.cursor], m.tab, m.detail.Width))
+	r, ok := m.selected()
+	if !ok {
+		if m.tab == len(tabNames)-1 { // the worklist covers every target
+			m.detail.SetContent(renderWorklist(m.out, "", m.detail.Width))
+		} else {
+			m.detail.SetContent(styleSubtle.Render("No targets match. Press / to change the search, or f and c to clear the filters."))
+		}
+		m.detail.GotoTop()
+		return
+	}
+	m.detail.SetContent(renderDetail(m.out, r, m.tab, m.detail.Width))
 	m.detail.GotoTop()
 }
 
@@ -413,6 +577,9 @@ func (m *Model) refreshDetail() {
 func (m Model) View() string {
 	if m.showDeps {
 		return placeCentered(m.width, m.height, renderDeps(m.deps, install.DetectLocal()))
+	}
+	if m.picker != nil {
+		return placeCentered(m.width, m.height, m.renderPicker())
 	}
 	title := styleTitle.Render("ctz") + " " + styleSubtle.Render("connectivity test zone")
 	switch m.phase {
@@ -433,26 +600,26 @@ func (m Model) viewRunning(title string) string {
 	if m.browse && m.out != nil && len(m.out.Results) > 0 {
 		hdr := fmt.Sprintf("%s  %s", title, styleSubtle.Render(fmt.Sprintf("scan running · %d/%d targets finished", len(m.out.Results), m.total)))
 		return hdr + "\n\n" + m.resultsBody() + "\n" +
-			styleHelp.Render("↑/↓ target · ←/→ tab · pgup/pgdn scroll · tab/esc back to live scan · ctrl+c quit")
+			m.searchLine() + m.helpLine("tab/esc back to live scan · ↑/↓ target · ←/→ tab · pgup/pgdn scroll · / search · f flagged · c connected · o sort · v sign off")
 	}
 	var b strings.Builder
 	b.WriteString(title + "\n\n")
 	status := "Enumerating targets…"
 	if m.total > 0 {
-		status = fmt.Sprintf("Testing %s (%d/%d)", m.current, m.index, m.total)
+		switch len(m.active) {
+		case 0:
+			status = fmt.Sprintf("Finishing up (%d/%d targets done)", m.finished, m.total)
+		case 1:
+			status = fmt.Sprintf("Testing %s (%d/%d done)", m.active[0], m.finished, m.total)
+		default:
+			status = fmt.Sprintf("Testing %d targets at once (%d/%d done)", len(m.active), m.finished, m.total)
+		}
 	}
 	if m.out != nil && len(m.out.Results) > 0 {
 		status += "  " + styleAccent.Render(fmt.Sprintf("· press tab to review %d finished", len(m.out.Results)))
 	}
-	b.WriteString(m.spin.View() + " " + status + "\n\n")
-	pct := 0.0
-	if m.total > 0 {
-		pct = float64(m.index-1) / float64(m.total)
-		if pct < 0 {
-			pct = 0
-		}
-	}
-	b.WriteString(m.bar.ViewAs(pct) + "\n\n")
+	b.WriteString(m.spin.View() + " " + status + styleSubtle.Render("  "+m.timing()) + "\n\n")
+	b.WriteString(m.bar.View() + "\n\n") // animated; its target is set as targets finish
 	room := max(3, m.height-9)
 	lines := m.log
 	if len(lines) > room {
@@ -475,6 +642,37 @@ func (m Model) viewRunning(title string) string {
 	return b.String()
 }
 
+// clock formats a duration as 45s, 3m05s or 1h02m.
+func clock(d time.Duration) string {
+	d = d.Round(time.Second)
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm%02ds", int(d.Minutes()), int(d.Seconds())%60)
+	}
+	return fmt.Sprintf("%dh%02dm", int(d.Hours()), int(d.Minutes())%60)
+}
+
+// timing is the elapsed time of the running scan and, once at least one target
+// has finished, an estimate of the time left for the remaining targets. The
+// estimate is the average pace so far, so it already reflects concurrency.
+func (m Model) timing() string {
+	now := m.now()
+	out := "elapsed " + clock(now.Sub(m.started))
+	if m.finished == 0 || m.finished >= m.total || m.firstAt.IsZero() {
+		return out
+	}
+	left := now.Sub(m.firstAt) / time.Duration(m.finished) * time.Duration(m.total-m.finished)
+	switch {
+	case left < time.Minute:
+		return out + " · under a minute left"
+	case left < time.Hour:
+		return out + fmt.Sprintf(" · about %d min left", int(left.Round(time.Minute).Minutes()))
+	}
+	return out + " · about " + clock(left.Round(time.Minute)) + " left"
+}
+
 // clipLines truncates each line to width so long messages don't wrap and
 // break the pane layout.
 func clipLines(lines []string, width int) string {
@@ -488,14 +686,29 @@ func clipLines(lines []string, width int) string {
 // renderProgress renders the right-hand pane: the stage checklist for the
 // target in progress followed by what has been learned about it so far.
 func (m Model) renderProgress(width, height int) string {
-	if m.current == "" {
+	if len(m.active) == 0 {
+		if m.total > 0 {
+			return styleSubtle.Render("Running the checks that cover all targets…")
+		}
 		return styleSubtle.Render("Waiting for the first target…")
 	}
 	var b strings.Builder
-	b.WriteString(styleHeading.Render(m.current) + "\n\n")
+	first := m.active[0]
+	if len(m.active) > 1 { // one line per target in progress, then detail for the oldest
+		for _, t := range m.active {
+			stage := m.stages[t].stage
+			if stage == "" {
+				stage = "starting"
+			}
+			b.WriteString(m.spin.View() + " " + styleAccent.Render(t) + styleSubtle.Render("  "+stage) + "\n")
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString(styleHeading.Render(first) + "\n\n")
+	info := m.stages[first]
 	cur := -1
 	for i, s := range runner.Stages {
-		if s == m.stage {
+		if s == info.stage {
 			cur = i
 		}
 	}
@@ -509,8 +722,8 @@ func (m Model) renderProgress(width, height int) string {
 			b.WriteString(styleSubtle.Render("○ "+s) + "\n")
 		}
 	}
-	if m.partial != nil && m.partial.Resolved {
-		b.WriteString("\n" + renderOverview(*m.partial, nseRunFromConfig(m.cfg), width-2))
+	if info.partial != nil && info.partial.Resolved {
+		b.WriteString("\n" + renderOverview(*info.partial, nseRunFromConfig(m.cfg), width-2))
 	}
 	lines := strings.Split(b.String(), "\n")
 	if len(lines) > height {
@@ -527,10 +740,17 @@ func (m Model) viewResults(title string) string {
 	if m.live {
 		hdrInfo = fmt.Sprintf("%d targets finished · scan did not complete", len(m.out.Results))
 	}
-	hdr := fmt.Sprintf("%s  %s", title, styleSubtle.Render(hdrInfo))
-	foot := styleHelp.Render("↑/↓ target · ←/→ tab · pgup/pgdn scroll · [/] resize list · s save JSON · n new scan · d deps · q quit")
+	if n := m.out.ToolMetadata.ExcludedTargets; n != nil && *n > 0 {
+		hdrInfo += fmt.Sprintf(" · %d not connected, left out", *n)
+	}
+	if f := m.filterSummary(); f != "" {
+		hdrInfo += " · " + f
+	}
+	hdr := xansi.Truncate(fmt.Sprintf("%s  %s", title, styleSubtle.Render(hdrInfo)), max(20, m.width-1), "…")
+	foot := m.searchLine() + m.helpLine("↑/↓ target · ←/→ tab · pgup/pgdn scroll or page · / search · f flagged · c connected · o sort · v sign off · e export") + "\n" +
+		m.helpLine("[/] resize list · s save JSON · n new scan · d deps · q quit")
 	if m.status != "" {
-		foot = m.status + "\n" + foot
+		foot = xansi.Truncate(m.status, max(20, m.width-1), "…") + "\n" + foot
 	}
 	return hdr + "\n\n" + m.resultsBody() + "\n" + foot
 }
@@ -538,14 +758,15 @@ func (m Model) viewResults(title string) string {
 // resultsBody renders the target list beside the tabbed detail pane.
 func (m Model) resultsBody() string {
 	lw := m.listWidth()
-	listRows := max(3, m.height-8)
+	listRows := m.listRows()
 	start := 0
 	if m.cursor >= listRows {
 		start = m.cursor - listRows + 1
 	}
 	var rows []string
-	for i := start; i < len(m.out.Results) && i < start+listRows; i++ {
-		r := m.out.Results[i]
+	view := m.listed()
+	for i := start; i < len(view) && i < start+listRows; i++ {
+		r := m.out.Results[view[i]]
 		dot := styleSubtle.Render("○")
 		switch {
 		case r.Connected:
@@ -556,12 +777,19 @@ func (m Model) resultsBody() string {
 		// Pane content is lw-2 wide (padding); the marker, dot and space take 3.
 		name := xansi.Truncate(r.Target, lw-5, "…")
 		line := dot + " " + name
+		if verify.OpenCount(r) > 0 { // something here still needs checking
+			dot = styleWarn.Render("?")
+		}
+		line = dot + " " + name
 		if i == m.cursor {
 			line = styleSelected.Render("▌") + dot + " " + styleSelected.Render(name)
 		} else {
 			line = " " + line
 		}
 		rows = append(rows, line)
+	}
+	if len(rows) == 0 {
+		rows = append(rows, styleSubtle.Render(" no targets match"))
 	}
 	left := stylePane.Width(lw).Height(listRows).Render(strings.Join(rows, "\n"))
 
@@ -573,8 +801,12 @@ func (m Model) resultsBody() string {
 			tabs = append(tabs, styleTabOff.Render(t))
 		}
 	}
+	if m.detailScrolls() { // show that pgup/pgdn have somewhere to go
+		tabs = append(tabs, styleSubtle.Render(fmt.Sprintf("  ↕ %d%%", int(m.detail.ScrollPercent()*100))))
+	}
 	right := lipgloss.JoinVertical(lipgloss.Left,
-		lipgloss.JoinHorizontal(lipgloss.Top, tabs...),
+		// Clip the tab row to the pane so a narrow terminal cannot wrap it.
+		xansi.Truncate(lipgloss.JoinHorizontal(lipgloss.Top, tabs...), m.detail.Width+4, "…"),
 		stylePane.Width(m.detail.Width+2).Render(m.detail.View()),
 	)
 	return lipgloss.JoinHorizontal(lipgloss.Top, left, " ", right)
@@ -584,5 +816,13 @@ func (m Model) reviewHint() string {
 	if m.out != nil {
 		return " · ctrl+o last results"
 	}
-	return ""
+	return " · ctrl+o open saved results"
+}
+
+// searchLine is the search box, shown above the key help while it is open.
+func (m Model) searchLine() string {
+	if !m.searching {
+		return ""
+	}
+	return m.search.View() + styleSubtle.Render("   enter keep · esc clear") + "\n"
 }

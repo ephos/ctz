@@ -69,10 +69,15 @@ type Config struct {
 	ZapMaxEndpoints   int
 
 	RateDelay float64
-	Ports     string
+	// Concurrency is how many targets are scanned at once; 0 means 1.
+	Concurrency int
+	Ports       string
 
 	OutJSON bool
-	OutDir  string
+	// ConnectedOnly leaves targets that did not resolve or have no open ports
+	// out of the results.
+	ConnectedOnly bool
+	OutDir        string
 }
 
 // Default returns a Config populated with the documented defaults.
@@ -99,6 +104,9 @@ func (c *Config) ApplyImplied() {
 		c.Nuclei = true
 	}
 }
+
+// MaxConcurrency caps --concurrency.
+const MaxConcurrency = 32
 
 var portsRe = regexp.MustCompile(`^\s*\d+\s*(,\s*\d+\s*)*$`)
 
@@ -153,6 +161,9 @@ func (c *Config) Validate() error {
 	}
 	if c.HTTPTimeout < 1 {
 		return errors.New("--http-timeout must be a positive integer")
+	}
+	if c.Concurrency < 0 || c.Concurrency > MaxConcurrency {
+		return fmt.Errorf("--concurrency must be between 1 and %d", MaxConcurrency)
 	}
 	if c.RateDelay < 0 {
 		return errors.New("--rate-delay must be a non-negative number")

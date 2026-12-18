@@ -267,10 +267,13 @@ type WAFResult struct {
 
 // TargetResult is everything learned about one hostname.
 type TargetResult struct {
-	Target          string           `json:"target"`
-	IPAddress       string           `json:"ipaddress"`
-	Resolved        bool             `json:"resolved"`
-	Connected       bool             `json:"connected"`
+	Target    string `json:"target"`
+	IPAddress string `json:"ipaddress"`
+	Resolved  bool   `json:"resolved"`
+	Connected bool   `json:"connected"`
+	// WebServer is the web server software and version the target discloses
+	// (Server header, else nmap's product), or null when none was seen.
+	WebServer       *string          `json:"web_server"`
 	Ports           []int            `json:"ports"`
 	Services        []Service        `json:"services"`
 	TLSCertificates []TLSCertificate `json:"tls_certificates"`
@@ -280,6 +283,17 @@ type TargetResult struct {
 	HostNSE         []HostNSE        `json:"host_nse"`
 	IPInfo          map[string]any   `json:"ipinfo,omitempty"`
 	ScanErrors      []string         `json:"scan_errors,omitempty"`
+	// Verification lists the operator's sign-offs on findings that the scan
+	// could only flag for checking. Absent when there are none.
+	Verification []Verification `json:"verification,omitempty"`
+}
+
+// Verification is a recorded sign-off on one check for one target.
+type Verification struct {
+	Check    string `json:"check"`    // php, node2shell or nemesiis
+	Status   string `json:"status"`   // patched, vulnerable or accepted
+	Evidence string `json:"evidence"` // what the scan saw when it was signed off
+	Date     string `json:"date"`     // YYYY-MM-DD
 }
 
 // Hint is an advisory prioritization hint.
@@ -394,7 +408,9 @@ type ToolMetadata struct {
 	SchemaVersion   string         `json:"schema_version"`
 	FeaturesEnabled *Ordered[bool] `json:"features_enabled"`
 	Options         ToolOptions    `json:"options"`
-	Notes           []string       `json:"notes"`
+	// ExcludedTargets counts targets left out by --connected-only.
+	ExcludedTargets *int     `json:"excluded_targets,omitempty"`
+	Notes           []string `json:"notes"`
 }
 
 // ToolOptions are the selected option values.
@@ -409,4 +425,6 @@ type ToolOptions struct {
 	ZapTimeoutMin    *int    `json:"zap_timeout_minutes"`
 	ZapMaxEndpoints  *int    `json:"zap_max_endpoints"`
 	RateDelay        float64 `json:"rate_delay"`
+	ConnectedOnly    bool    `json:"connected_only"`
+	Concurrency      int     `json:"concurrency"`
 }

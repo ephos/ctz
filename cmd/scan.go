@@ -16,6 +16,7 @@ import (
 	"ctz/internal/report"
 	"ctz/internal/runner"
 	"ctz/internal/sanitize"
+	"ctz/internal/verify"
 )
 
 const (
@@ -80,9 +81,11 @@ func addScanFlags(c *cobra.Command, cfg *config.Config) {
 	f.IntVar(&cfg.ZapSpiderMinutes, "zap-spider-minutes", cfg.ZapSpiderMinutes, "minutes of ZAP spidering per endpoint; implies --zap")
 	f.IntVar(&cfg.ZapTimeoutMinutes, "zap-timeout-minutes", cfg.ZapTimeoutMinutes, "max minutes per ZAP baseline scan; implies --zap")
 	f.IntVar(&cfg.ZapMaxEndpoints, "zap-max-endpoints", cfg.ZapMaxEndpoints, "max endpoints to scan with ZAP; implies --zap")
+	f.IntVar(&cfg.Concurrency, "concurrency", 1, "number of targets to scan at the same time (1-32)")
 	f.Float64Var(&cfg.RateDelay, "rate-delay", 0, "delay in seconds between optional evidence requests")
 	f.StringVarP(&cfg.Ports, "ports", "p", cfg.Ports, "comma-separated ports to test")
 	f.BoolVar(&cfg.OutJSON, "outjson", false, "save JSON output to connectivity-results.json (-oj)")
+	f.BoolVar(&cfg.ConnectedOnly, "connected-only", false, "leave targets that did not resolve or have no open ports out of the results (-co)")
 	f.StringVar(&cfg.OutDir, "outdir", "", "output directory for the JSON file (-od)")
 }
 
@@ -149,6 +152,13 @@ func (s *scanCmd) run(c *cobra.Command) error {
 	out, err := r.Run(ctx)
 	if err != nil {
 		return err
+	}
+	// Carry over the sign-offs recorded in the TUI, so the JSON says which
+	// findings were already checked on the server.
+	if store, err := verify.OpenStore(verify.DefaultPath()); err != nil {
+		fmt.Fprintf(os.Stderr, "%s sign-offs not loaded: %v\n", warnPx, err)
+	} else {
+		store.ApplyAll(out)
 	}
 	data, err := report.JSON(out)
 	if err != nil {

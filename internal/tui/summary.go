@@ -7,9 +7,9 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
-	"ctz/internal/httpev"
 	"ctz/internal/model"
 	"ctz/internal/scan"
+	"ctz/internal/verify"
 )
 
 // certLifetimeDays is the span the certificate gauge fills over; 90 days is a
@@ -48,7 +48,11 @@ func renderSummary(out *model.Output, r model.TargetResult, width int) string {
 	if info := r.IPInfo; info != nil {
 		meta = append(meta, strings.TrimSpace(fmt.Sprint(info["asn"], " ", info["as_name"])), fmt.Sprint(info["country"]))
 	}
-	b.WriteString(styleSubtle.Render(strings.Join(meta, " · ")) + "\n\n")
+	b.WriteString(styleSubtle.Render(strings.Join(meta, " · ")) + "\n")
+	if r.WebServer != nil {
+		b.WriteString(styleSubtle.Render("web server  ") + styleAccent.Render(*r.WebServer) + "\n")
+	}
+	b.WriteString("\n")
 
 	hints := targetHints(out, r.Target)
 	b.WriteString(strings.Join(wrapTokens(badges(r, hints), " ", w), "\n") + "\n\n")
@@ -100,16 +104,16 @@ func badges(r model.TargetResult, hints []model.Hint) []string {
 	case r.WAF.Checked:
 		out = append(out, pill("NO WAF", colMuted))
 	}
-	if st := phpInfo(r); len(st.cves) > 0 {
-		out = append(out, pill("⚠ PHP "+st.version, colBad))
-	} else if st.version != "" {
+	// Banner-based results are questions for the operator, not confirmed
+	// problems: amber until signed off, red only when confirmed vulnerable.
+	items := verify.Items(r)
+	hasPHP := false
+	for _, it := range items {
+		hasPHP = hasPHP || it.Check == verify.PHP
+		out = append(out, verifyPill(r, it))
+	}
+	if st := phpInfo(r); !hasPHP && st.version != "" {
 		out = append(out, pill("PHP "+st.version, colAccent))
-	}
-	if a, v := nodeInfo(r); a == httpev.NodeAffected {
-		out = append(out, pill("⚠ NODE "+v, colBad))
-	}
-	if iisFlagged(r) {
-		out = append(out, pill("⚠ IIS: VERIFY PATCH", colBad))
 	}
 	counts := map[string]int{}
 	for _, h := range hints {
@@ -349,15 +353,21 @@ func webCard(r model.TargetResult, w int) string {
 			body = append(body, prefix+l)
 		}
 	}
-	if st := phpInfo(r); len(st.cves) > 0 {
-		body = append(body, styleBad.Render("⚠ PHP "+st.version+" potentially affected by "+strings.Join(st.cves, ", "))+styleSubtle.Render(" (banner only)"))
+	for _, it := range verify.Items(r) {
+		if st := verify.Status(r, it.Check); st == verify.Patched || st == verify.Accepted {
+			continue // settled; the sign-off line below says so
+		}
+		switch it.Check {
+		case verify.PHP:
+			body = append(body, "? "+phpSummary(r))
+		case verify.NemesIIS:
+			body = append(body, "? "+iisSummary(r))
+		case verify.Node2Shell:
+			body = append(body, "? "+nodeSummary(r))
+		}
 	}
-	if iisFlagged(r) {
-		body = append(body, "⚠ "+iisSummary(r))
-	}
-	node, _ := nodeInfo(r)
-	if node == httpev.NodeAffected {
-		body = append(body, "⚠ "+nodeSummary(r))
+	for _, l := range signOffLines(r) {
+		body = append(body, "✓ "+l)
 	}
 
 	waf := styleSubtle.Render("not checked")
@@ -375,11 +385,7 @@ func webCard(r model.TargetResult, w int) string {
 			body = append(body, endpointLines(e)...)
 		}
 	}
-	border := lipgloss.TerminalColor(colAccent)
-	if len(phpInfo(r).cves) > 0 || node == httpev.NodeAffected || iisFlagged(r) {
-		border = colBad
-	}
-	return card("Web & technology", body, w, border)
+	return card("Web & technology", body, w, verifyColor(r, colAccent))
 }
 
 // endpointLines is the status line for one HTTP endpoint plus its header gauge.

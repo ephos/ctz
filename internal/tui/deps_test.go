@@ -468,7 +468,7 @@ func TestSummaryTab(t *testing.T) {
 	}}
 	v := ansi.ReplaceAllString(renderDetail(out, r, 0, 100), "")
 	for _, want := range []string{
-		"● CONNECTED", "✗ CERT EXPIRED", "WAF Cloudflare", "⚠ PHP 8.2.10", "2 HIGH", "1 LOW",
+		"● CONNECTED", "✗ CERT EXPIRED", "WAF Cloudflare", "? VERIFY PHP 8.2.10", "2 HIGH", "1 LOW",
 		"Open ports (3)", "‹80 http›", "‹443 https›", "‹3389 ms-wbt-server›",
 		"shop.example.com", "port 443", "Let's Encrypt (R11)", "EXPIRED 3 days ago", "✓ covers shop.example.com", "(2 name(s))",
 		"other.example.com", "port 8443", "40 days left", "✗ does not cover shop.example.com",
@@ -560,7 +560,7 @@ func TestSummaryEmptyStates(t *testing.T) {
 }
 
 func TestSummaryIsFirstTabAndKeysFollow(t *testing.T) {
-	if tabNames[0] != "Summary" || len(tabNames) != 5 {
+	if tabNames[0] != "Summary" || len(tabNames) != 6 || tabNames[5] != "Worklist" {
 		t.Fatalf("tabs = %v", tabNames)
 	}
 	m := resultsModel(120, "a.example.com")

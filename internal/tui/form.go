@@ -152,6 +152,10 @@ func dnsWordlistDefault(have func(string) bool) string {
 	return ""
 }
 
+// tuiConcurrency is the TUI's default for how many targets are scanned at
+// once. The command line defaults to 1, like the original script.
+const tuiConcurrency = 4
+
 func newForm() *form { return newFormFor(exec.LookPath, os.Getenv) }
 
 // newFormFor builds the form with defaults suited to the environment: optional
@@ -201,6 +205,7 @@ func newFormFor(lookPath func(string) (string, error), getenv func(string) strin
 		impliesToggle("OWASP ZAP baseline", textField("ZAP timeout (min)", "per baseline scan; editing this turns ZAP on", "", strconv.Itoa(d.ZapTimeoutMinutes), intSet("ZAP timeout minutes", func(c *config.Config, n int) { c.ZapTimeoutMinutes = n })))[0],
 		impliesToggle("OWASP ZAP baseline", textField("ZAP max endpoints", "editing this turns ZAP on", "", strconv.Itoa(d.ZapMaxEndpoints), intSet("ZAP max endpoints", func(c *config.Config, n int) { c.ZapMaxEndpoints = n })))[0],
 		textField("HTTP timeout (s)", "", "", strconv.Itoa(d.HTTPTimeout), intSet("HTTP timeout", func(c *config.Config, n int) { c.HTTPTimeout = n })),
+		textField("Concurrency", "targets scanned at the same time, 1-32", "", strconv.Itoa(tuiConcurrency), intSet("Concurrency", func(c *config.Config, n int) { c.Concurrency = n })),
 		textField("Rate delay (s)", "between evidence requests", "", "0", func(c *config.Config, v string) error {
 			f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
 			if err != nil {
@@ -210,6 +215,7 @@ func newFormFor(lookPath func(string) (string, error), getenv func(string) strin
 			return nil
 		}),
 		outputToggle(toggleField("Save JSON", "write connectivity-results.json", true, func(c *config.Config, on bool) { c.OutJSON = on })),
+		outputToggle(toggleField("Connected targets only", "leave out targets that did not resolve or have no open ports", false, func(c *config.Config, on bool) { c.ConnectedOnly = on })),
 		textField("Output directory", "used when Save JSON is on", "current directory", "", func(c *config.Config, v string) error { c.OutDir = strings.TrimSpace(v); return nil }),
 		secretField("ipinfo API key", "for the ipinfo.io option · hidden · or: export IPINFO_API_KEY=<key> before ctz", ipinfoPlaceholder(getenv), func(c *config.Config, v string) error { c.IPInfoKey = strings.TrimSpace(v); return nil }),
 	}

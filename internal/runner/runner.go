@@ -5,9 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"ctz/internal/config"
@@ -51,21 +54,30 @@ type Event struct {
 	// target's hints before the run completes.
 	Done  *model.TargetResult
 	Hints []model.Hint
+	// Finished is set once per target when all work on it has ended, whether
+	// or not it was kept in the results.
+	Finished bool
+}
+
+// emit delivers one event at a time, so Emit never runs concurrently.
+func (r *Runner) emit(e Event) {
+	if r.Emit == nil {
+		return
+	}
+	r.emitMu.Lock()
+	defer r.emitMu.Unlock()
+	r.Emit(e)
 }
 
 func (r *Runner) done(tr model.TargetResult, hc *hints.Collector) {
-	if r.Emit != nil {
-		r.Emit(Event{Target: tr.Target, Done: &tr, Hints: hc.Sorted()})
-	}
+	r.emit(Event{Target: tr.Target, Done: &tr, Hints: hc.Sorted()})
 }
 
 // Stages lists the per-target steps in the order they run.
 var Stages = []string{"Resolve DNS", "Port scan", "TLS certificates", "WAF detection", "HTTP evidence", "IP info"}
 
 func (r *Runner) stage(target, stage string, partial model.TargetResult) {
-	if r.Emit != nil {
-		r.Emit(Event{Target: target, Stage: stage, Partial: &partial})
-	}
+	r.emit(Event{Target: target, Stage: stage, Partial: &partial})
 }
 
 // Runner executes scans.
@@ -74,6 +86,11 @@ type Runner struct {
 	Exec   execx.Runner
 	Emit   func(Event)
 	APIKey string // ipinfo key; defaults to $IPINFO_API_KEY
+
+	// Resolve looks a hostname up; nil means scan.Resolve.
+	Resolve func(ctx context.Context, hostname string) string
+
+	emitMu sync.Mutex
 }
 
 // New returns a Runner using the real command executor.
@@ -82,15 +99,11 @@ func New(cfg config.Config, emit func(Event)) *Runner {
 }
 
 func (r *Runner) info(format string, a ...any) {
-	if r.Emit != nil {
-		r.Emit(Event{Level: Info, Msg: fmt.Sprintf(format, a...)})
-	}
+	r.emit(Event{Level: Info, Msg: fmt.Sprintf(format, a...)})
 }
 
 func (r *Runner) warn(format string, a ...any) {
-	if r.Emit != nil {
-		r.Emit(Event{Level: Warn, Msg: fmt.Sprintf(format, a...)})
-	}
+	r.emit(Event{Level: Warn, Msg: fmt.Sprintf(format, a...)})
 }
 
 func (r *Runner) sleep(ctx context.Context) {
@@ -184,77 +197,43 @@ func (r *Runner) Run(ctx context.Context) (*model.Output, error) {
 	// answer from another site is not evidence about the target, and requesting
 	// it would take the scan out of scope (or into the operator's own network).
 	client := httpev.ScopedClient(time.Duration(cfg.HTTPTimeout)*time.Second, domains)
+	// Each worker scans one target at a time; outcomes keep the target order.
+	scanner := &targetScan{r: r, ctx: ctx, hc: hc, client: client, work: work, ipc: ipc, total: len(targets)}
+	outcomes := make([]outcome, len(targets))
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for w := 0; w < max(1, cfg.Concurrency); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				outcomes[i] = scanner.scan(targets[i])
+			}
+		}()
+	}
+feed:
+	for i := range targets {
+		select {
+		case jobs <- i:
+		case <-ctx.Done():
+			break feed
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	results := make([]model.TargetResult, 0, len(targets))
+	excluded := 0 // targets left out by ConnectedOnly
 	var httpURLs []string
-
-	for i, target := range targets {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	for _, o := range outcomes {
+		httpURLs = append(httpURLs, o.urls...)
+		if o.keep {
+			results = append(results, o.tr)
+		} else {
+			excluded++
 		}
-		if r.Emit != nil {
-			r.Emit(Event{Level: Info, Msg: fmt.Sprintf("[%d/%d] Testing %s", i+1, len(targets), target), Index: i + 1, Total: len(targets), Target: target})
-		}
-		r.stage(target, Stages[0], model.TargetResult{Target: target})
-		ip := scan.Resolve(ctx, target)
-		if ip == "" {
-			tr := model.TargetResult{
-				Target: target, Ports: []int{}, Services: []model.Service{}, TLSCertificates: []model.TLSCertificate{},
-				WAF: waf.Default(), HTTP: model.HTTPResult{Endpoints: []model.HTTPEndpoint{}},
-				NSE: []model.NSEEntry{}, HostNSE: []model.HostNSE{},
-			}
-			results = append(results, tr)
-			r.done(tr, hc)
-			continue
-		}
-		part := model.TargetResult{Target: target, IPAddress: ip, Resolved: true}
-		r.stage(target, Stages[1], part)
-		nm := scan.Host(ctx, r.Exec, cfg, work, target)
-		part.Ports, part.Services, part.Connected = nm.OpenPorts, nm.Services, len(nm.OpenPorts) > 0
-		part.ScanErrors = nm.Errors
-		for _, e := range nm.Errors {
-			r.warn("%s: %s", target, e)
-		}
-		r.stage(target, Stages[2], part)
-		certs := tlsinfo.Scan(ctx, target, nm.OpenPorts)
-		part.TLSCertificates = certs
-		r.stage(target, Stages[3], part)
-		w := waf.Scan(ctx, r.Exec, cfg, target, nm.OpenPorts)
-		part.WAF = w
-		cands := httpev.Candidates(target, nm.OpenPorts, nm.Services)
-		for _, c := range cands {
-			httpURLs = append(httpURLs, c.URL)
-		}
-		httpRes := model.HTTPResult{Endpoints: []model.HTTPEndpoint{}}
-		if cfg.HTTPEvidence {
-			httpRes.Checked = true
-			part.HTTP = httpRes
-			r.stage(target, Stages[4], part)
-			for _, c := range cands {
-				r.sleep(ctx)
-				ep := httpev.Fetch(ctx, client, c, httpev.Checks{Node2Shell: cfg.Node2Shell, NemesIIS: cfg.NemesIIS})
-				hc.HTTP(ep)
-				httpRes.Endpoints = append(httpRes.Endpoints, ep)
-				part.HTTP = httpRes
-				r.stage(target, Stages[4], part)
-			}
-		}
-		r.stage(target, Stages[5], part)
-		hc.Exposure(target, nm.OpenPorts)
-		if cfg.ServiceVersion {
-			hc.ServiceVersion(target, nm.Services)
-		}
-		hc.TLS(target, certs)
-		tr := model.TargetResult{
-			Target: target, IPAddress: ip, Resolved: true, Connected: len(nm.OpenPorts) > 0,
-			Ports: nm.OpenPorts, Services: nm.Services, TLSCertificates: certs, WAF: w, HTTP: httpRes,
-			NSE: nm.NSE, HostNSE: nm.HostNSE, ScanErrors: nm.Errors,
-		}
-		if info := ipc.Lookup(ctx, ip); info != nil {
-			tr.IPInfo = info
-		}
-		results = append(results, tr)
-		r.done(tr, hc)
-		r.sleep(ctx)
 	}
 	sort.SliceStable(results, func(i, j int) bool { return results[i].Target < results[j].Target })
 
@@ -272,7 +251,7 @@ func (r *Runner) Run(ctx context.Context) (*model.Output, error) {
 		Nuclei:             nr,
 		Zap:                zr,
 		PrioritizationHint: hc.Sorted(),
-		ToolMetadata:       toolMetadata(cfg),
+		ToolMetadata:       toolMetadata(cfg, excluded),
 	}
 	reg := registration.New(r.Exec)
 	if len(domains) == 1 {
@@ -293,7 +272,113 @@ func (r *Runner) Run(ctx context.Context) (*model.Output, error) {
 	return out, nil
 }
 
-func toolMetadata(cfg *config.Config) model.ToolMetadata {
+// outcome is what scanning one target produced.
+type outcome struct {
+	tr   model.TargetResult
+	urls []string // HTTP(S) endpoints found, for nuclei and ZAP
+	keep bool     // false when ConnectedOnly leaves the target out
+}
+
+// targetScan holds what the per-target workers share.
+type targetScan struct {
+	r       *Runner
+	ctx     context.Context
+	hc      *hints.Collector
+	client  *http.Client
+	work    string
+	ipc     *ipinfo.Client
+	total   int
+	started atomic.Int32
+}
+
+// scan runs every per-target stage for one hostname. It is safe to call from
+// several goroutines.
+func (s *targetScan) scan(target string) (o outcome) {
+	r, ctx, cfg, hc := s.r, s.ctx, &s.r.Cfg, s.hc
+	if ctx.Err() != nil {
+		return o
+	}
+	n := int(s.started.Add(1))
+	r.emit(Event{Level: Info, Msg: fmt.Sprintf("[%d/%d] Testing %s", n, s.total, target), Index: n, Total: s.total, Target: target})
+	defer func() { r.emit(Event{Target: target, Finished: true}) }()
+
+	r.stage(target, Stages[0], model.TargetResult{Target: target})
+	resolve := r.Resolve
+	if resolve == nil {
+		resolve = scan.Resolve
+	}
+	ip := resolve(ctx, target)
+	if ip == "" {
+		if cfg.ConnectedOnly {
+			return o
+		}
+		o.tr = model.TargetResult{
+			Target: target, Ports: []int{}, Services: []model.Service{}, TLSCertificates: []model.TLSCertificate{},
+			WAF: waf.Default(), HTTP: model.HTTPResult{Endpoints: []model.HTTPEndpoint{}},
+			NSE: []model.NSEEntry{}, HostNSE: []model.HostNSE{},
+		}
+		o.keep = true
+		r.done(o.tr, hc)
+		return o
+	}
+	part := model.TargetResult{Target: target, IPAddress: ip, Resolved: true}
+	r.stage(target, Stages[1], part)
+	nm := scan.Host(ctx, r.Exec, cfg, s.work, target)
+	part.Ports, part.Services, part.Connected = nm.OpenPorts, nm.Services, len(nm.OpenPorts) > 0
+	part.ScanErrors = nm.Errors
+	for _, e := range nm.Errors {
+		r.warn("%s: %s", target, e)
+	}
+	r.stage(target, Stages[2], part)
+	certs := tlsinfo.Scan(ctx, target, nm.OpenPorts)
+	part.TLSCertificates = certs
+	r.stage(target, Stages[3], part)
+	w := waf.Scan(ctx, r.Exec, cfg, target, nm.OpenPorts)
+	part.WAF = w
+	cands := httpev.Candidates(target, nm.OpenPorts, nm.Services)
+	for _, c := range cands {
+		o.urls = append(o.urls, c.URL)
+	}
+	httpRes := model.HTTPResult{Endpoints: []model.HTTPEndpoint{}}
+	if cfg.HTTPEvidence {
+		httpRes.Checked = true
+		part.HTTP = httpRes
+		r.stage(target, Stages[4], part)
+		for _, c := range cands {
+			r.sleep(ctx)
+			ep := httpev.Fetch(ctx, s.client, c, httpev.Checks{Node2Shell: cfg.Node2Shell, NemesIIS: cfg.NemesIIS})
+			hc.HTTP(ep)
+			httpRes.Endpoints = append(httpRes.Endpoints, ep)
+			part.HTTP = httpRes
+			r.stage(target, Stages[4], part)
+		}
+	}
+	r.stage(target, Stages[5], part)
+	hc.Exposure(target, nm.OpenPorts)
+	if cfg.ServiceVersion {
+		hc.ServiceVersion(target, nm.Services)
+	}
+	hc.TLS(target, certs)
+	o.tr = model.TargetResult{
+		Target: target, IPAddress: ip, Resolved: true, Connected: len(nm.OpenPorts) > 0,
+		Ports: nm.OpenPorts, Services: nm.Services, TLSCertificates: certs, WAF: w, HTTP: httpRes,
+		NSE: nm.NSE, HostNSE: nm.HostNSE, ScanErrors: nm.Errors,
+		WebServer: httpev.WebServer(cands, httpRes.Endpoints),
+	}
+	if cfg.ConnectedOnly && !o.tr.Connected {
+		r.sleep(ctx)
+		return o
+	}
+	if info := s.ipc.Lookup(ctx, ip); info != nil {
+		o.tr.IPInfo = info
+	}
+	o.keep = true
+	r.done(o.tr, hc)
+	r.sleep(ctx)
+	return o
+}
+
+func toolMetadata(cfg *config.Config, excluded int) model.ToolMetadata {
 	feat := model.NewOrdered[bool]()
 	feat.Set("node2shell", cfg.Node2Shell)
 	feat.Set("nemesiis", cfg.NemesIIS)
@@ -302,7 +387,7 @@ func toolMetadata(cfg *config.Config) model.ToolMetadata {
 	feat.Set("http_evidence", cfg.HTTPEvidence)
 	feat.Set("nuclei", cfg.Nuclei)
 	feat.Set("zap", cfg.Zap)
-	opt := model.ToolOptions{HTTPTimeout: cfg.HTTPTimeout, NucleiTemplates: model.Str(cfg.NucleiTemplates), NucleiHeadless: cfg.NucleiHeadless, RateDelay: cfg.RateDelay}
+	opt := model.ToolOptions{HTTPTimeout: cfg.HTTPTimeout, NucleiTemplates: model.Str(cfg.NucleiTemplates), NucleiHeadless: cfg.NucleiHeadless, RateDelay: cfg.RateDelay, ConnectedOnly: cfg.ConnectedOnly, Concurrency: max(1, cfg.Concurrency)}
 	if cfg.NSE {
 		opt.NSEScripts = &cfg.NSEScripts
 	}
@@ -315,8 +400,12 @@ func toolMetadata(cfg *config.Config) model.ToolMetadata {
 		opt.ZapTimeoutMin = &cfg.ZapTimeoutMinutes
 		opt.ZapMaxEndpoints = &cfg.ZapMaxEndpoints
 	}
+	var left *int
+	if cfg.ConnectedOnly {
+		left = &excluded
+	}
 	return model.ToolMetadata{
-		SchemaVersion: "2.0", FeaturesEnabled: feat, Options: opt,
+		SchemaVersion: "2.0", FeaturesEnabled: feat, Options: opt, ExcludedTargets: left,
 		Notes: []string{
 			"Nuclei findings are hypotheses requiring analyst validation.",
 			"OWASP ZAP baseline findings are passive-scan evidence requiring validation.",

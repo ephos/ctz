@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"ctz/internal/model"
 )
@@ -35,11 +36,16 @@ var serviceExposure = map[int]exposure{
 
 // Collector accumulates hints during a run.
 type Collector struct {
+	mu    sync.Mutex
 	hints []model.Hint
 }
 
 // Add appends a hint.
-func (c *Collector) Add(h model.Hint) { c.hints = append(c.hints, h) }
+func (c *Collector) Add(h model.Hint) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.hints = append(c.hints, h)
+}
 
 func intp(i int) *int { return &i }
 
@@ -222,7 +228,9 @@ func ZapSeverity(risk any) string {
 
 // Sorted returns the hints ordered by severity string, category, target, port.
 func (c *Collector) Sorted() []model.Hint {
+	c.mu.Lock()
 	out := append([]model.Hint{}, c.hints...)
+	c.mu.Unlock()
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i], out[j]
 		if a.SeverityHint != b.SeverityHint {
