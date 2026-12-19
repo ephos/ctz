@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -556,5 +558,155 @@ func TestEnumerationFailureStopsRunningScans(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not return after an enumeration failure")
+	}
+}
+
+func TestResumeSkipsFinishedTargetsAndZones(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		calls []string
+	)
+	resolve := func(context.Context, string) string { return "192.0.2.1" }
+	cfg := zoneConfig(t)
+	cfg.OutJSON, cfg.OutDir = true, t.TempDir()
+	cpPath := filepath.Join(cfg.OutDir, "ctz-checkpoint.jsonl")
+
+	// First run: the first zone (a.one.test, b.a.one.test) is scanned, then
+	// enumeration of the second zone fails.
+	var (
+		finished  int
+		firstDone = make(chan struct{})
+	)
+	r1 := &Runner{Cfg: cfg, Resolve: resolve, Emit: func(e Event) {
+		if e.Finished {
+			if finished++; finished == 2 {
+				close(firstDone)
+			}
+		}
+	}}
+	r1.Exec = zoneExec(&calls, &mu, func(root string) int {
+		if root == "one.test" {
+			select {
+			case <-firstDone:
+			case <-time.After(20 * time.Second):
+			}
+			return 1
+		}
+		return 0
+	})
+	if _, err := r1.Run(context.Background()); err == nil {
+		t.Fatal("the first run should fail")
+	}
+	if _, err := os.Stat(cpPath); err != nil || r1.CheckpointPath() != cpPath {
+		t.Fatalf("a failed run must leave its checkpoint: %v (path %q)", err, r1.CheckpointPath())
+	}
+
+	// Starting again without choosing is refused, and nothing is scanned.
+	calls = nil
+	ok := zoneExec(&calls, &mu, func(string) int { return 0 })
+	if _, err := (&Runner{Cfg: cfg, Exec: ok, Resolve: resolve}).Run(context.Background()); err == nil || !strings.Contains(err.Error(), "--resume") || len(calls) != 0 {
+		t.Fatalf("err = %v, calls = %v", err, calls)
+	}
+	// So is resuming with options that change the results.
+	other := cfg
+	other.Resume, other.ServiceVersion = true, true
+	if _, err := (&Runner{Cfg: other, Exec: ok, Resolve: resolve}).Run(context.Background()); err == nil || !strings.Contains(err.Error(), "service_version") || len(calls) != 0 {
+		t.Fatalf("err = %v, calls = %v", err, calls)
+	}
+
+	// Resume: only the second zone is enumerated and only its target scanned.
+	cfg.Resume = true
+	var restored, done []string
+	r2 := &Runner{Cfg: cfg, Exec: ok, Resolve: resolve, Emit: func(e Event) {
+		if e.Finished && e.Restored {
+			restored = append(restored, e.Target+"@"+e.Zone)
+		}
+		if e.Done != nil {
+			done = append(done, e.Target)
+		}
+	}}
+	out, err := r2.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(calls)
+	if got := strings.Join(calls, "; "); got != "nmap one.test; subfinder one.test" {
+		t.Errorf("commands after resume = %q", got)
+	}
+	sort.Strings(restored)
+	if strings.Join(restored, " ") != "a.one.test@a.one.test b.a.one.test@a.one.test" || len(done) != 3 {
+		t.Errorf("restored = %v, done = %v", restored, done)
+	}
+	if ri := out.ToolMetadata.Resume; ri == nil || ri.RestoredTargets != 2 || ri.FirstStarted == "" {
+		t.Errorf("resume info = %+v", ri)
+	}
+	if _, err := os.Stat(cpPath); err != nil {
+		t.Errorf("the checkpoint stays until the results are written: %v", err)
+	}
+	if err := r2.FinishCheckpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(cpPath); !errors.Is(err, os.ErrNotExist) {
+		t.Error("FinishCheckpoint should delete the checkpoint")
+	}
+
+	// The resumed output matches an uninterrupted run of the same scan.
+	fresh := zoneConfig(t)
+	fresh.DomainsFile = cfg.DomainsFile
+	want, err := (&Runner{Cfg: fresh, Exec: zoneExec(&calls, &mu, func(string) int { return 0 }), Resolve: resolve}).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	asJSON := func(v any) string {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	if a, b := asJSON(out.Results), asJSON(want.Results); a != b {
+		t.Errorf("results differ after a resume:\n got %s\nwant %s", a, b)
+	}
+	if a, b := asJSON(out.PrioritizationHint), asJSON(want.PrioritizationHint); a != b || len(out.PrioritizationHint) == 0 {
+		t.Errorf("hints differ after a resume:\n got %s\nwant %s", a, b)
+	}
+	if want.ToolMetadata.Resume != nil {
+		t.Error("an uninterrupted run has no resume info")
+	}
+	// A run that saves nothing keeps no checkpoint.
+	if entries, _ := os.ReadDir(filepath.Dir(fresh.DomainsFile)); len(entries) != 1 {
+		t.Errorf("unexpected files written: %v", entries)
+	}
+}
+
+func TestCancelledTargetIsNotCheckpointed(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		calls []string
+	)
+	cfg := zoneConfig(t)
+	cfg.OutJSON, cfg.OutDir, cfg.Concurrency = true, t.TempDir(), 1
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	inner := zoneExec(&calls, &mu, func(string) int { return 0 })
+	r := &Runner{Cfg: cfg, Resolve: func(context.Context, string) string { return "192.0.2.1" }}
+	r.Exec = func(c context.Context, name string, args ...string) (execx.Result, error) {
+		if name == "nmap" && args[len(args)-1] == "b.a.one.test" {
+			cancel() // the run is interrupted while this target is being scanned
+		}
+		return inner(c, name, args...)
+	}
+	if _, err := r.Run(ctx); err == nil {
+		t.Fatal("a cancelled run should return an error")
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.OutDir, "ctz-checkpoint.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"target":{"target":"a.one.test"`) {
+		t.Errorf("the target finished before the interrupt should be recorded:\n%s", data)
+	}
+	if strings.Contains(string(data), `"target":{"target":"b.a.one.test"`) {
+		t.Errorf("the interrupted target must not be recorded as finished:\n%s", data)
 	}
 }

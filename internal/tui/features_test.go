@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"ctz/internal/checkpoint"
+	"ctz/internal/config"
 	"ctz/internal/httpev"
 	"ctz/internal/model"
 	"ctz/internal/report"
@@ -540,5 +543,112 @@ func TestOverallAndZoneProgressBars(t *testing.T) {
 	n1, _ = n1.(Model).Update(eventMsg(runner.Event{Target: "a", Zone: "one.test", Finished: true}))
 	if got := n1.(Model); strings.Contains(ansi.ReplaceAllString(got.View(), ""), "Overall") || !near(got.bar.Percent(), 0.25) {
 		t.Errorf("a single zone should show one bar: bar=%v", got.bar.Percent())
+	}
+}
+
+func TestRestoredTargetsDoNotSkewTheEstimate(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	m := newModel("")
+	m.showDeps = false
+	m.now = func() time.Time { return now }
+	m.phase, m.stages, m.started = phaseRunning, map[string]stageInfo{}, now
+	m.events = make(chan tea.Msg, 16)
+	send := func(e runner.Event) {
+		next, _ := m.Update(eventMsg(e))
+		m = next.(Model)
+	}
+	// 10 targets, 6 of them restored from a checkpoint at once.
+	send(runner.Event{Queued: 10})
+	for i := 0; i < 6; i++ {
+		send(runner.Event{Target: fmt.Sprintf("r%d.example.com", i), Finished: true, Restored: true})
+	}
+	if m.finished != 6 || m.restored != 6 || m.timing() != "elapsed 0s" {
+		t.Fatalf("finished=%d restored=%d timing=%q", m.finished, m.restored, m.timing())
+	}
+	send(runner.Event{Index: 7, Total: 10, Target: "a.example.com"})
+	now = now.Add(10 * time.Minute)
+	send(runner.Event{Target: "a.example.com", Finished: true})
+	// One target scanned in 10 minutes, 3 left: 30 minutes, not 10*3/7.
+	if got := m.timing(); got != "elapsed 10m00s · about 30 min left" {
+		t.Errorf("timing = %q", got)
+	}
+}
+
+func TestResumeToggleSetsResumeOrRestart(t *testing.T) {
+	f := newForm()
+	var toggle *field
+	for _, fd := range f.fields {
+		if fd.label == "Resume unfinished scan" {
+			toggle = fd
+		}
+	}
+	if toggle == nil || !toggle.on {
+		t.Fatal("the resume toggle should exist and default to on")
+	}
+	cfg := config.Default()
+	toggle.toggle(&cfg, toggle.on)
+	if !cfg.Resume || cfg.Restart {
+		t.Errorf("on: resume=%v restart=%v", cfg.Resume, cfg.Restart)
+	}
+	toggle.toggle(&cfg, false)
+	if cfg.Resume || !cfg.Restart {
+		t.Errorf("off: resume=%v restart=%v", cfg.Resume, cfg.Restart)
+	}
+}
+
+func TestResumeUsesTheCheckpointsOptionsNotTheForms(t *testing.T) {
+	dir := t.TempDir()
+	started := config.Default()
+	started.DomainsFile, started.ServiceVersion, started.HTTPEvidence, started.NemesIIS, started.Nuclei, started.OutJSON = "/tmp/zones.txt", true, true, true, true, true
+	raw, _ := json.Marshal(started)
+	cp, err := checkpoint.Open(dir, map[string]string{"zones": "example.com"}, checkpoint.Fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp.SaveConfig(raw)
+	cp.Close()
+
+	form := config.Default() // the form as it is when the TUI is reopened
+	form.Domain, form.OutDir, form.Resume, form.Concurrency, form.IPInfoKey = "other.example", dir, true, 6, "key"
+	got, note := resumeConfig(form)
+	if got.DomainsFile != "/tmp/zones.txt" || got.Domain != "" || !got.ServiceVersion || !got.HTTPEvidence || !got.NemesIIS || !got.Nuclei || !got.OutJSON {
+		t.Errorf("scan options should come from the checkpoint: %+v", got)
+	}
+	if !got.Resume || got.OutDir != dir || got.Concurrency != 6 || got.IPInfoKey != "key" || note == "" {
+		t.Errorf("output directory, key and pacing stay the form's: %+v note=%q", got, note)
+	}
+
+	// Resume off, or no checkpoint: the form is used as it is.
+	form.Resume = false
+	if got, note := resumeConfig(form); got != form || note != "" {
+		t.Errorf("resume off must not touch the form's options: %+v", got)
+	}
+	form.Resume, form.OutDir = true, t.TempDir()
+	if got, note := resumeConfig(form); got != form || note != "" {
+		t.Errorf("no checkpoint: %+v", got)
+	}
+
+	// A checkpoint from an earlier ctz: result-shaping options are restored,
+	// zones and the later stages come from the form.
+	old := t.TempDir()
+	oc, _ := checkpoint.Open(old, map[string]string{"zones": "a.example.com,b.example.com", "ports": "80", "service_version": "true", "waf": "true"}, checkpoint.Fresh)
+	oc.Close()
+	form = config.Default()
+	form.DomainsFile, form.OutDir, form.Resume, form.Zap, form.OutJSON = "zones.txt", old, true, true, true
+	got, _ = resumeConfig(form)
+	if got.DomainsFile != "zones.txt" || got.Ports != "80" || !got.ServiceVersion || !got.WAF || got.HTTPEvidence || !got.Zap || !got.OutJSON {
+		t.Errorf("earlier checkpoint: %+v", got)
+	}
+}
+
+func TestResumeCommandNeedsACheckpointAndZones(t *testing.T) {
+	if err := Resume(t.TempDir(), "", "", 0); err == nil || !strings.Contains(err.Error(), "nothing to resume") {
+		t.Errorf("err = %v", err)
+	}
+	old := t.TempDir()
+	oc, _ := checkpoint.Open(old, map[string]string{"zones": "a.example.com,b.example.com", "ports": "80"}, checkpoint.Fresh)
+	oc.Close()
+	if err := Resume(old, "", "", 0); err == nil || !strings.Contains(err.Error(), "--domains-file") {
+		t.Errorf("err = %v", err)
 	}
 }

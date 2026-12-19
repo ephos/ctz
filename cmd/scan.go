@@ -10,7 +10,9 @@ import (
 	"syscall"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
+	"ctz/internal/checkpoint"
 	"ctz/internal/config"
 	"ctz/internal/install"
 	"ctz/internal/report"
@@ -86,6 +88,8 @@ func addScanFlags(c *cobra.Command, cfg *config.Config) {
 	f.Float64Var(&cfg.RateDelay, "rate-delay", 0, "delay in seconds between optional evidence requests")
 	f.StringVarP(&cfg.Ports, "ports", "p", cfg.Ports, "comma-separated ports to test")
 	f.BoolVar(&cfg.OutJSON, "outjson", false, "save JSON output to connectivity-results.json (-oj)")
+	f.BoolVar(&cfg.Resume, "resume", false, "continue an unfinished scan from the checkpoint in the output directory; starts a new scan when there is none")
+	f.BoolVar(&cfg.Restart, "restart", false, "discard the checkpoint of an unfinished scan and start again")
 	f.BoolVar(&cfg.ConnectedOnly, "connected-only", false, "leave targets that did not resolve or have no open ports out of the results (-co)")
 	f.StringVar(&cfg.OutDir, "outdir", "", "output directory for the JSON file (-od)")
 }
@@ -120,7 +124,54 @@ func isTerminal(f *os.File) bool {
 	return err == nil && st.Mode()&os.ModeCharDevice != 0
 }
 
+// restoreOptions makes a resume use the options of the scan it continues, so
+// they need not be given again: the options recorded in the output directory's
+// checkpoint are the starting point, and every option given on this command
+// line replaces the recorded one. It applies to checkpoints of TUI scans too.
+func (s *scanCmd) restoreOptions(c *cobra.Command) error {
+	if !s.cfg.Resume {
+		return nil
+	}
+	path := checkpoint.Path(s.cfg.OutDir)
+	saved, complete, ok, err := runner.SavedConfig(s.cfg.OutDir)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		if s.cfg.Domain == "" && s.cfg.DomainsFile == "" {
+			return fmt.Errorf("nothing to resume: no checkpoint at %s. Give the scan's options (--domain or --domains-file), and --outdir if its results are saved elsewhere", path)
+		}
+		return nil // no unfinished scan: this is a new one
+	}
+	given := map[string]string{}
+	c.Flags().Visit(func(f *pflag.Flag) { given[f.Name] = f.Value.String() })
+	// Naming the zones one way replaces the recorded other way.
+	if _, ok := given["domain"]; ok {
+		saved.DomainsFile = ""
+	}
+	if _, ok := given["domains-file"]; ok {
+		saved.Domain = ""
+	}
+	*s.cfg = saved
+	for name, value := range given {
+		if err := c.Flags().Set(name, value); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(os.Stderr, "%s Using the options recorded in %s; options given now replace them.\n", infoPx, path)
+	if !complete {
+		if s.cfg.Domain == "" && s.cfg.DomainsFile == "" {
+			return fmt.Errorf("the checkpoint at %s was made by an earlier ctz and does not record its zones file: add --domains-file", path)
+		}
+		fmt.Fprintf(os.Stderr, "%s This checkpoint was made by an earlier ctz: it does not record the nuclei, ZAP, whois, concurrency or rate-delay options. Add them if the scan used them. Results will be saved (--outjson).\n", warnPx)
+	}
+	return nil
+}
+
 func (s *scanCmd) run(c *cobra.Command) error {
+	if err := s.restoreOptions(c); err != nil {
+		return err
+	}
 	cfg := *s.cfg
 	applyImplied(c, &cfg)
 	if err := cfg.Validate(); err != nil {
@@ -143,6 +194,9 @@ func (s *scanCmd) run(c *cobra.Command) error {
 	defer stop()
 
 	r := runner.New(cfg, func(e runner.Event) {
+		if e.Msg == "" {
+			return // a progress event for the TUI (stage, zone, finished): nothing to print
+		}
 		msg := sanitize.Text(e.Msg) // may quote tool output or remote names
 		if e.Level == runner.Warn {
 			fmt.Fprintf(os.Stderr, "%s %s\n", warnPx, msg)
@@ -152,6 +206,11 @@ func (s *scanCmd) run(c *cobra.Command) error {
 	})
 	out, err := r.Run(ctx)
 	if err != nil {
+		if path := r.CheckpointPath(); path != "" {
+			if _, serr := os.Stat(path); serr == nil {
+				fmt.Fprintf(os.Stderr, "%s Finished targets are kept in %s. Run \"ctz scan --resume\" from the same directory to continue (add --outdir if you used it).\n", warnPx, path)
+			}
+		}
 		return err
 	}
 	// Carry over the sign-offs recorded in the TUI, so the JSON says which
@@ -176,6 +235,10 @@ func (s *scanCmd) run(c *cobra.Command) error {
 			return err
 		}
 		fmt.Fprintf(os.Stderr, "%s JSON saved to: %s\n", infoPx, path)
+	}
+	// The results are written out, so the checkpoint is no longer needed.
+	if err := r.FinishCheckpoint(); err != nil {
+		fmt.Fprintf(os.Stderr, "%s checkpoint not removed: %v\n", warnPx, err)
 	}
 	fmt.Fprintf(os.Stderr, "%s Done.\n", infoPx)
 	return nil

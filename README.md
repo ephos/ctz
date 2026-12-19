@@ -46,8 +46,57 @@ ctz -d example.com -oj -sv -he -nu -zap
 ctz -d example.com -p 22,80,443 -oj -od ./results
 ```
 
+## Long scans: checkpoint and resume
+
+A scan that saves its results (`--outjson`) records each target in
+`ctz-checkpoint.jsonl` in the output directory as soon as that target is
+finished, and each zone's target list as soon as the zone is enumerated. Every
+record is flushed to disk before the scan moves on. If the scan stops part-way
+(interrupt, crash, reboot, a failed zone), run the same command with `--resume`:
+
+```console
+ctz -df domains.txt -sv -he -oj --concurrency 4            # stops at hour 14
+ctz -df domains.txt -sv -he -oj --concurrency 4 --resume   # continues
+```
+
+- `ctz scan --resume` on its own is enough: a resume uses the options the scan
+  was started with, which are recorded in the checkpoint (never the ipinfo
+  key), whether the TUI or the command line started it. Add `--outdir` if the
+  scan used it. Any option given with `--resume` replaces the recorded one.
+- Finished targets and enumerated zones are not repeated. Targets that were in
+  progress when the scan stopped are scanned again.
+- `--resume` with no checkpoint starts a new scan, so one command can be used
+  for the first run and for every retry.
+- Starting without `--resume` while a checkpoint exists is refused, so a day of
+  progress is never overwritten by accident. `--restart` discards it.
+- A checkpoint is resumed only with the same zones and the same options that
+  shape a target's result (ports, `-sv`, `--nse`, `-he`, `--node2shell`,
+  `--nemesiis`, `--waf`, `--ipinfo`, enumeration options, `--connected-only`).
+  Otherwise ctz stops and lists what differs. Concurrency, rate delay and the
+  nuclei, ZAP and whois options may change between runs.
+- The checkpoint is deleted once the final results have been written.
+- Only one scan can use a checkpoint at a time: a second ctz started on the
+  same output directory while the first is running is refused.
+- `--resume` also works without `--outjson`, for runs redirected from stdout.
+- nuclei, ZAP and whois run after all targets and are not checkpointed: a scan
+  that stops during them resumes at the start of that final stage.
+- After a resume, `tool_metadata.resume` gives `restored_targets` and
+  `first_started`: those targets were observed before `run_datetime`.
+- The file holds scan results and is readable by its owner only.
+
+`ctz tui --resume` opens the TUI already continuing the unfinished scan, with
+no form to fill in (add `--outdir` if the scan used it, and `--domains-file`
+for a checkpoint written by an earlier ctz).
+
+In the TUI form, **Resume unfinished scan** (on by default) does the same: when a
+checkpoint exists, the scan continues with the options it was started with,
+not the form's (output directory, ipinfo key, concurrency and rate delay still
+come from the form), and the log says so. Turn the toggle off to discard a
+checkpoint and scan with the form's options.
+
 Differences from the script:
 
+- Checkpoint and resume, described above, are not in the script.
 - With several zones (`--domains-file`), a zone's targets are scanned as soon as
   that zone has been enumerated, while later zones are still being enumerated.
   A zone's own enumeration always finishes before any of its targets is
@@ -206,6 +255,7 @@ Defaults:
 | Connected targets only | off |
 | Concurrency | 4 |
 | Enumerate all zones first | off |
+| Resume unfinished scan | on |
 | WAF detection | on if `wafw00f` is installed |
 | Registration (RDAP/whois) | on if `whois` is installed |
 | DNS wordlist | `default` (embedded list, enables `dnsx` brute-force) if `dnsx` is installed, else empty |

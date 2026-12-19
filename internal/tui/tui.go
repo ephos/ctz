@@ -3,7 +3,9 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -17,6 +19,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	xansi "github.com/charmbracelet/x/ansi"
 
+	"ctz/internal/checkpoint"
 	"ctz/internal/config"
 	"ctz/internal/install"
 	"ctz/internal/model"
@@ -40,6 +43,10 @@ type (
 		out *model.Output // sanitized for display
 		raw *model.Output // as collected; this is what gets saved
 		err error
+		// finish deletes the scan's checkpoint; kept is where the checkpoint
+		// of a failed scan was left ("" when there is none).
+		finish func() error
+		kept   string
 	}
 )
 
@@ -64,6 +71,8 @@ type Model struct {
 	// enumerating is true while later zones may still add targets, so total
 	// is a lower bound.
 	enumerating bool
+	restored    int     // finished targets that came from a checkpoint
+	initCmd     tea.Cmd // starts a scan as the program opens (ctz tui --resume)
 	// Per-zone progress, for the overall bar and the current-zone bar.
 	overall   progress.Model
 	zones     int                  // how many zones the scan covers; 0 until known
@@ -165,8 +174,80 @@ func Run(open string) error {
 	return err
 }
 
+// Resume opens the TUI already running the unfinished scan whose checkpoint
+// is in outDir, with the options that scan was started with. domain or
+// domainsFile, when given, name the zones: a checkpoint written by an earlier
+// ctz does not record them. concurrency 0 means the TUI's default.
+func Resume(outDir, domain, domainsFile string, concurrency int) error {
+	form := config.Default()
+	form.Resume, form.OutJSON, form.OutDir = true, true, outDir
+	form.Domain, form.DomainsFile = domain, domainsFile
+	form.Concurrency = tuiConcurrency
+	if concurrency > 0 {
+		form.Concurrency = concurrency
+	}
+	saved, complete, ok, err := runner.SavedConfig(outDir)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("nothing to resume: no checkpoint at %s (add --outdir if the scan saved its results elsewhere)", checkpoint.Path(outDir))
+	}
+	if complete && domain == "" && domainsFile == "" {
+		form.Domain, form.DomainsFile = saved.Domain, saved.DomainsFile
+	}
+	cfg, _ := resumeConfig(form)
+	if complete && (domain != "" || domainsFile != "") {
+		cfg.Domain, cfg.DomainsFile = domain, domainsFile
+	}
+	if cfg.Domain == "" && cfg.DomainsFile == "" {
+		return fmt.Errorf("the checkpoint at %s was made by an earlier ctz and does not record its zones file: add --domains-file", checkpoint.Path(outDir))
+	}
+	cfg.ApplyImplied()
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	m := New()
+	m.showDeps = false
+	m, m.initCmd = m.startScan(cfg)
+	if m.phase != phaseRunning { // a required tool is missing
+		return errors.New(m.form.err)
+	}
+	_, err = tea.NewProgram(m, tea.WithAltScreen()).Run()
+	return err
+}
+
 // Init implements tea.Model.
-func (m Model) Init() tea.Cmd { return textinputBlink() }
+func (m Model) Init() tea.Cmd { return tea.Batch(textinputBlink(), m.initCmd) }
+
+// resumeConfig makes a resumed scan use the options of the scan it continues.
+// With Resume on and a checkpoint in the output directory, the options the
+// checkpoint records replace the form's, whichever of the TUI or the command
+// line started that scan; note says so. The form still supplies what a
+// checkpoint never holds or what may change between runs: the output
+// directory, the ipinfo key, concurrency and rate delay.
+func resumeConfig(form config.Config) (cfg config.Config, note string) {
+	if !form.Resume {
+		return form, ""
+	}
+	saved, complete, ok, err := runner.SavedConfig(form.OutDir)
+	if err != nil || !ok {
+		return form, "" // nothing to resume, or unreadable: the run reports it
+	}
+	cfg = saved
+	cfg.Resume, cfg.Restart = true, false
+	cfg.OutDir, cfg.IPInfoKey, cfg.Concurrency, cfg.RateDelay = form.OutDir, form.IPInfoKey, form.Concurrency, form.RateDelay
+	note = "Resuming an unfinished scan with the options it was started with, not the form's. Turn off Resume unfinished scan to start a new one."
+	if !complete {
+		// An earlier ctz recorded only the options that shape a result.
+		cfg.Domain, cfg.DomainsFile = form.Domain, form.DomainsFile
+		cfg.Nuclei, cfg.NucleiSeverities, cfg.NucleiTemplates, cfg.NucleiHeadless = form.Nuclei, form.NucleiSeverities, form.NucleiTemplates, form.NucleiHeadless
+		cfg.Zap, cfg.ZapImage, cfg.ZapSpiderMinutes, cfg.ZapTimeoutMinutes, cfg.ZapMaxEndpoints = form.Zap, form.ZapImage, form.ZapSpiderMinutes, form.ZapTimeoutMinutes, form.ZapMaxEndpoints
+		cfg.Whois, cfg.EnumerateFirst, cfg.OutJSON = form.Whois, form.EnumerateFirst, form.OutJSON
+		note = "Resuming an unfinished scan with the scan options it was started with; zones, nuclei, ZAP and whois come from the form. Turn off Resume unfinished scan to start a new one."
+	}
+	return cfg, note
+}
 
 func (m Model) startScan(cfg config.Config) (Model, tea.Cmd) {
 	m.refreshDeps()
@@ -175,9 +256,14 @@ func (m Model) startScan(cfg config.Config) (Model, tea.Cmd) {
 		m.showDeps = true
 		return m, nil
 	}
+	cfg, note := resumeConfig(cfg)
 	m.cfg = cfg
 	m.phase = phaseRunning
 	m.log, m.index, m.total, m.finished, m.status = nil, 0, 0, 0, ""
+	if note != "" {
+		m.log = append(m.log, styleWarn.Render("[!]")+" "+note)
+	}
+	m.restored = 0
 	m.active, m.stages, m.enumerating = nil, map[string]stageInfo{}, true
 	m.started, m.firstAt, m.took = m.now(), time.Time{}, 0
 	m.zones, m.zoneOrder, m.zoneTotal, m.zoneDone = 0, nil, map[string]int{}, map[string]int{}
@@ -193,7 +279,13 @@ func (m Model) startScan(cfg config.Config) (Model, tea.Cmd) {
 		// sequences before anything is drawn.
 		r := runner.New(cfg, func(e runner.Event) { ch <- eventMsg(sanitize.Deep(e)) })
 		out, err := r.Run(ctx)
-		ch <- doneMsg{out: sanitize.Deep(out), raw: out, err: err}
+		kept := ""
+		if err != nil {
+			if _, serr := os.Stat(r.CheckpointPath()); serr == nil {
+				kept = r.CheckpointPath()
+			}
+		}
+		ch <- doneMsg{out: sanitize.Deep(out), raw: out, err: err, finish: r.FinishCheckpoint, kept: kept}
 	}()
 	return m, tea.Batch(m.spin.Tick, waitForEvent(ch), barReset, tea.SetWindowTitle("ctz · scanning"))
 }
@@ -314,6 +406,9 @@ func (m Model) updateRunning(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.cancel()
 			m.phase = phaseForm
 			m.form.err = "scan cancelled; ctrl+o reviews its finished targets"
+			if m.cfg.Resume || m.cfg.OutJSON {
+				m.form.err += " · with Resume unfinished scan on, ctrl+r continues it"
+			}
 			return m, nil
 		case "tab":
 			if m.out != nil && len(m.out.Results) > 0 {
@@ -344,6 +439,9 @@ func (m Model) updateRunning(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.Finished {
 			m.finished++
+			if msg.Restored { // taken from the checkpoint, not scanned now
+				m.restored++
+			}
 			delete(m.stages, msg.Target)
 			for i, t := range m.active {
 				if t == msg.Target {
@@ -402,6 +500,9 @@ func (m Model) updateRunning(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.phase = phaseForm
 			m.form.err = "scan failed: " + msg.err.Error()
+			if msg.kept != "" {
+				m.form.err += " · finished targets are kept in " + msg.kept + "; run again with Resume unfinished scan on to continue"
+			}
 			return m, nil
 		}
 		m.out, m.raw, m.live, m.browse = msg.out, msg.raw, false, false
@@ -414,8 +515,15 @@ func (m Model) updateRunning(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.refreshDetail()
 		m.took = m.now().Sub(m.started)
 		m.status = ""
+		saved := true
 		if m.cfg.OutJSON {
-			m.save()
+			saved = m.save()
+		}
+		// Keep the checkpoint if the results could not be written.
+		if saved && msg.finish != nil {
+			if err := msg.finish(); err != nil {
+				m.status += styleBad.Render("  checkpoint not removed: " + err.Error())
+			}
 		}
 		m.status = strings.TrimSpace(styleGood.Render("scan finished in "+clock(m.took)) + "  " + m.status)
 		return m, tea.SetWindowTitle(fmt.Sprintf("ctz · done · %d targets", len(m.out.Results)))
@@ -423,7 +531,7 @@ func (m Model) updateRunning(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *Model) save() {
+func (m *Model) save() bool {
 	out := m.raw
 	if out == nil {
 		out = m.out
@@ -431,9 +539,10 @@ func (m *Model) save() {
 	path, err := report.Save(out, m.cfg.OutDir)
 	if err != nil {
 		m.status = styleBad.Render("save failed: " + err.Error())
-		return
+		return false
 	}
 	m.status = styleGood.Render("JSON saved to " + path)
+	return true
 }
 
 func (m Model) updateResults(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -774,10 +883,13 @@ func (m Model) timing() string {
 	if m.enumerating && m.total > 0 {
 		return out + " · more targets may be added" // no honest estimate yet
 	}
-	if m.finished == 0 || m.finished >= m.total || m.firstAt.IsZero() {
+	// Targets restored from a checkpoint took no time, so they say nothing
+	// about how long the rest will take.
+	scanned := m.finished - m.restored
+	if scanned <= 0 || m.finished >= m.total || m.firstAt.IsZero() {
 		return out
 	}
-	left := now.Sub(m.firstAt) / time.Duration(m.finished) * time.Duration(m.total-m.finished)
+	left := now.Sub(m.firstAt) / time.Duration(scanned) * time.Duration(m.total-m.finished)
 	switch {
 	case left < time.Minute:
 		return out + " · under a minute left"

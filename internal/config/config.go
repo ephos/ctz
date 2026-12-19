@@ -46,7 +46,7 @@ type Config struct {
 
 	WAF            bool
 	IPInfo         bool
-	IPInfoKey      string // secret; overrides $IPINFO_API_KEY. Never serialize or log.
+	IPInfoKey      string `json:"-"` // secret; overrides $IPINFO_API_KEY. Never serialize or log.
 	Whois          bool
 	ServiceVersion bool
 	NSE            bool
@@ -78,6 +78,11 @@ type Config struct {
 	Ports          string
 
 	OutJSON bool
+	// Resume continues an unfinished scan from the checkpoint in OutDir;
+	// Restart discards that checkpoint. A checkpoint is kept while a scan runs
+	// whenever OutJSON or Resume is set.
+	Resume  bool
+	Restart bool
 	// ConnectedOnly leaves targets that did not resolve or have no open ports
 	// out of the results.
 	ConnectedOnly bool
@@ -141,6 +146,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Domain == "" && c.DomainsFile == "" {
 		return errors.New("missing required domain or domains file")
+	}
+	if c.Resume && c.Restart {
+		return errors.New("use either --resume or --restart, not both")
 	}
 	if c.DomainsFile != "" {
 		if err := fileCheck("Domains file", c.DomainsFile); err != nil {

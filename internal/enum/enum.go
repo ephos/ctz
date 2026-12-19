@@ -213,3 +213,14 @@ type failedErr struct{ tool, root string }
 func (e failedErr) Error() string { return e.tool + " failed for " + e.root }
 
 func errFailed(tool, root string) error { return failedErr{tool, root} }
+
+// FilterValid returns the names that are valid hostnames, in order.
+func FilterValid(names []string) []string {
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		if ValidHostname(n) {
+			out = append(out, n)
+		}
+	}
+	return out
+}

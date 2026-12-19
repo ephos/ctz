@@ -47,6 +47,20 @@ func (c *Collector) Add(h model.Hint) {
 	c.hints = append(c.hints, h)
 }
 
+// Merge appends hints collected elsewhere, such as for one target.
+func (c *Collector) Merge(hs []model.Hint) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.hints = append(c.hints, hs...)
+}
+
+// All returns a copy of the hints in the order they were added.
+func (c *Collector) All() []model.Hint {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]model.Hint{}, c.hints...)
+}
+
 func intp(i int) *int { return &i }
 
 // Exposure adds hints for externally reachable administrative services.

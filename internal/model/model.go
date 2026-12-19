@@ -409,8 +409,20 @@ type ToolMetadata struct {
 	FeaturesEnabled *Ordered[bool] `json:"features_enabled"`
 	Options         ToolOptions    `json:"options"`
 	// ExcludedTargets counts targets left out by --connected-only.
-	ExcludedTargets *int     `json:"excluded_targets,omitempty"`
-	Notes           []string `json:"notes"`
+	ExcludedTargets *int `json:"excluded_targets,omitempty"`
+	// Resume is set when part of the results came from a checkpoint.
+	Resume *ResumeInfo `json:"resume,omitempty"`
+	Notes  []string    `json:"notes"`
+}
+
+// ResumeInfo describes a scan that was continued from a checkpoint, so a
+// reader knows some targets were observed earlier than run_datetime.
+type ResumeInfo struct {
+	// RestoredTargets is how many targets were taken from the checkpoint
+	// instead of being scanned again.
+	RestoredTargets int `json:"restored_targets"`
+	// FirstStarted is when the scan was first started (RFC 3339).
+	FirstStarted string `json:"first_started"`
 }
 
 // ToolOptions are the selected option values.

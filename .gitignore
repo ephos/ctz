@@ -54,3 +54,4 @@ security-scan/
 
 # Built binary
 /ctz
+ctz-checkpoint.jsonl
