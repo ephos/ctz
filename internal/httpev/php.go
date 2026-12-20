@@ -10,9 +10,17 @@ import (
 
 var phpBannerRe = regexp.MustCompile(`(?i)\bPHP/(\d+)\.(\d+)\.(\d+)`)
 
-var phpFixed = map[[2]int]int{{8, 2}: 35, {8, 3}: 36, {8, 4}: 27, {8, 5}: 12}
-
-var phpCVEs = []string{"CVE-2026-109618", "CVE-2026-109619"}
+// phpReleases are the PHP security releases tracked here. fixed maps a branch
+// to the first patch version with the fixes.
+var phpReleases = []struct {
+	cves  []string
+	fixed map[[2]int]int
+}{
+	// October 21, 2026: PHP2Shell.
+	{[]string{"CVE-2026-109618", "CVE-2026-109619"}, map[[2]int]int{{8, 2}: 35, {8, 3}: 36, {8, 4}: 27, {8, 5}: 12}},
+	// November 19, 2026: session serializer mismatch and PHP-FPM request smuggling.
+	{[]string{"CVE-2026-115560", "CVE-2026-129289"}, map[[2]int]int{{8, 2}: 36, {8, 3}: 37, {8, 4}: 28, {8, 5}: 13}},
+}
 
 func inLegacyRange(b [2]int) bool {
 	ge := b[0] > 5 || (b[0] == 5 && b[1] >= 4)
@@ -54,43 +62,42 @@ func AssessPHPCVE(headers map[string]string) []model.PHPFinding {
 			minor, _ := strconv.Atoi(value[loc[4]:loc[5]])
 			patch, _ := strconv.Atoi(value[loc[6]:loc[7]])
 			branch := [2]int{major, minor}
-			fixed, hasFixed := phpFixed[branch]
-			if !hasFixed && !inLegacyRange(branch) {
-				continue
-			}
-			if hasFixed && patch >= fixed {
-				continue
-			}
 			version := value[loc[2]:loc[7]]
-			for _, cve := range phpCVEs {
-				dup := false
-				for _, f := range findings {
-					if f.CVE == cve && f.Version == version {
-						dup = true
-						break
-					}
-				}
-				if dup {
+			for _, rel := range phpReleases {
+				fixed, hasFixed := rel.fixed[branch]
+				if (!hasFixed && !inLegacyRange(branch)) || (hasFixed && patch >= fixed) {
 					continue
 				}
-				var fv *string
-				if hasFixed {
-					s := fmt.Sprintf("8.%d.%d", minor, fixed)
-					fv = &s
+				for _, cve := range rel.cves {
+					dup := false
+					for _, f := range findings {
+						if f.CVE == cve && f.Version == version {
+							dup = true
+							break
+						}
+					}
+					if dup {
+						continue
+					}
+					var fv *string
+					if hasFixed {
+						s := fmt.Sprintf("8.%d.%d", minor, fixed)
+						fv = &s
+					}
+					findings = append(findings, model.PHPFinding{
+						CVE:             cve,
+						Version:         version,
+						Assessment:      "potentially_affected",
+						DetectionMethod: "http_version_banner",
+						Header:          header,
+						Value:           value,
+						FixedVersion:    fv,
+						Validation: "Verify the installed PHP package and vendor security advisory. " +
+							"Banners may be stale or spoofed and vendor backports may fix older " +
+							"versions. This check does not confirm exploitability.",
+						Recommendation: "Install a vendor-patched PHP package or upgrade to a fixed supported release.",
+					})
 				}
-				findings = append(findings, model.PHPFinding{
-					CVE:             cve,
-					Version:         version,
-					Assessment:      "potentially_affected",
-					DetectionMethod: "http_version_banner",
-					Header:          header,
-					Value:           value,
-					FixedVersion:    fv,
-					Validation: "Verify the installed PHP package and vendor security advisory. " +
-						"Banners may be stale or spoofed and vendor backports may fix older " +
-						"versions. This check does not confirm exploitability.",
-					Recommendation: "Install a vendor-patched PHP package or upgrade to a fixed supported release.",
-				})
 			}
 		}
 	}

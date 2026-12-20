@@ -81,7 +81,7 @@ func TestRunEndToEnd(t *testing.T) {
 		t.Error("excluded_targets should be absent without --connected-only")
 	}
 	ep := res.HTTP.Endpoints[0]
-	if !ep.Reachable || len(ep.PHPCVEFindings) != 2 {
+	if !ep.Reachable || len(ep.PHPCVEFindings) != 4 {
 		t.Errorf("endpoint: %+v", ep)
 	}
 	if len(out.Nuclei.Findings) != 1 || len(out.Nuclei.Errors) != 1 {

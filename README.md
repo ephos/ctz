@@ -344,8 +344,8 @@ still open has a `?` in the list.
 Sign-offs are stored in `verified.json` in your configuration directory
 (`~/.config/ctz/` on Linux) and applied to later scans, in the TUI and on the
 command line, as a `verification` list on the target in the JSON. A sign-off
-holds only while the scan keeps seeing the same thing: if the PHP version or
-the IIS assessment changes, the item goes back to "to verify".
+holds only while the scan keeps seeing the same thing: if the PHP version,
+the CVEs flagged for it or the IIS assessment changes, the item goes back to "to verify".
 
 The **Worklist** tab (`6`) lists every item across all targets, open ones first
 with the steps to verify them. `e` exports it as a Markdown checklist and a CSV.
@@ -389,7 +389,14 @@ were not run show "not checked" or "none identified" rather than a result.
 
 The Overview tab shows a `PHP` line whenever HTTP evidence ran: the version from the
 `Server` / `X-Powered-By` banner and whether it falls in the range flagged for
-CVE-2026-109618 and CVE-2026-109619, or "version not disclosed". This is
+these, or "version not disclosed":
+
+| CVEs | Fixed in | Notes |
+| --- | --- | --- |
+| CVE-2026-109618, CVE-2026-109619 (PHP2Shell) | 8.2.35, 8.3.36, 8.4.27, 8.5.12 | October 21, 2026 |
+| CVE-2026-115560, CVE-2026-129289 | 8.2.36, 8.3.37, 8.4.28, 8.5.13 | November 19, 2026; the second affects only PHP-FPM with connection reuse |
+
+PHP 5.4 to 8.1 is flagged for all four and has no upstream fix. This is
 banner-only triage. Banners can be stale, spoofed or backported, and many
 hardened or CDN-fronted servers don't disclose a version, so a hit needs
 confirming against the installed package and the vendor advisory.

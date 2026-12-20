@@ -59,10 +59,13 @@ func phpItem(r model.TargetResult) (Item, bool) {
 		}
 		v := e.PHPCVEFindings[0].Version
 		return Item{
-			Check: PHP, Label: "PHP " + v, Evidence: "PHP " + v,
-			Detail: "banner version is below the fix for " + strings.Join(cves, ", "),
+			Check: PHP, Label: "PHP " + v,
+			// Naming the CVEs reopens a sign-off when a later scan flags the
+			// same version for something new.
+			Evidence: "PHP " + v + " (" + strings.Join(cves, ", ") + ")",
+			Detail:   "banner version is below the fix for " + strings.Join(cves, ", "),
 			HowTo: "Run `php -v` on the server, then compare the installed package with your distribution's advisory for " +
-				strings.Join(cves, " and ") + ". Fixed upstream in 8.2.35, 8.3.36, 8.4.27 and 8.5.12; " +
+				strings.Join(cves, " and ") + ". Fixed upstream in 8.2.36, 8.3.37, 8.4.28 and 8.5.13; " +
 				"older branches need a vendor backport, which keeps the old version number.",
 		}, true
 	}
