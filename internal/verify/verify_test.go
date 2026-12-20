@@ -24,7 +24,7 @@ func target(name, php string, iis string) model.TargetResult {
 }
 
 func TestItems(t *testing.T) {
-	if n := len(Items(target("clean.example.com", "8.4.27", httpev.IISInconclusive))); n != 0 {
+	if n := len(Items(target("clean.example.com", "8.4.28", httpev.IISInconclusive))); n != 0 {
 		t.Errorf("patched PHP and no IIS banner should need nothing, got %d items", n)
 	}
 	items := Items(target("a.example.com", "8.2.10", httpev.IISAspNet))
@@ -82,7 +82,7 @@ func TestStoreSignOffLifecycle(t *testing.T) {
 	if OpenCount(later) != 1 { // confirmed vulnerable stays open
 		t.Errorf("open = %d, want 1", OpenCount(later))
 	}
-	if later.Verification[0].Date == "" || later.Verification[0].Evidence != "PHP 8.2.10" {
+	if later.Verification[0].Date == "" || !strings.HasPrefix(later.Verification[0].Evidence, "PHP 8.2.10 (CVE-") {
 		t.Errorf("sign-off details missing: %+v", later.Verification[0])
 	}
 
@@ -91,6 +91,15 @@ func TestStoreSignOffLifecycle(t *testing.T) {
 	again.Apply(&changed)
 	if Status(changed, PHP) != "" || Status(changed, NemesIIS) != Vulnerable {
 		t.Errorf("stale sign-off applied: %+v", changed.Verification)
+	}
+	// So is a newly tracked flaw in the same version: "PHP 8.2.10" is what was
+	// recorded when only the October CVEs were checked.
+	old, _ := OpenStore("")
+	old.Targets[r.Target] = map[string]Entry{PHP: {Status: Patched, Evidence: "PHP 8.2.10", Date: "2026-11-01"}}
+	newer := target("a.example.com", "8.2.10", "")
+	old.Apply(&newer)
+	if Status(newer, PHP) != "" {
+		t.Error("a sign-off given before the November CVEs must not cover them")
 	}
 	other := target("b.example.com", "8.2.10", "")
 	again.Apply(&other)

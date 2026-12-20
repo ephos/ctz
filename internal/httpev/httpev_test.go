@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -19,27 +20,34 @@ func assess(version string) []model.PHPFinding {
 }
 
 func TestPHPSupportedBranchBoundaries(t *testing.T) {
-	for minor, fixed := range map[int]int{2: 35, 3: 36, 4: 27, 5: 12} {
-		f := assess(fmt.Sprintf("8.%d.%d", minor, fixed-1))
-		if len(f) != 2 {
-			t.Fatalf("8.%d.%d: want 2 findings, got %d", minor, fixed-1, len(f))
-		}
-		cves := map[string]bool{f[0].CVE: true, f[1].CVE: true}
-		if !cves["CVE-2026-109618"] || !cves["CVE-2026-109619"] {
-			t.Errorf("unexpected CVEs %v", cves)
-		}
-		if f[0].Assessment != "potentially_affected" {
-			t.Errorf("assessment = %s", f[0].Assessment)
-		}
-		want := fmt.Sprintf("8.%d.%d", minor, fixed)
-		if f[0].FixedVersion == nil || *f[0].FixedVersion != want {
-			t.Errorf("fixed_version = %v, want %s", f[0].FixedVersion, want)
-		}
-		if got := assess(want); len(got) != 0 {
-			t.Errorf("%s should be fixed, got %d findings", want, len(got))
-		}
-		if got := assess(fmt.Sprintf("8.%d.%d", minor, fixed+1)); len(got) != 0 {
-			t.Errorf("above fixed should be clean")
+	october := []string{"CVE-2026-109618", "CVE-2026-109619"}
+	november := []string{"CVE-2026-115560", "CVE-2026-129289"}
+	for minor, octFix := range map[int]int{2: 35, 3: 36, 4: 27, 5: 12} {
+		novFix := map[int]int{2: 36, 3: 37, 4: 28, 5: 13}[minor]
+		for patch, want := range map[int][]string{
+			octFix - 1: append(slices.Clone(october), november...),
+			octFix:     november, // has the October fixes only
+			novFix:     nil,
+			novFix + 1: nil,
+		} {
+			v := fmt.Sprintf("8.%d.%d", minor, patch)
+			var got []string
+			for _, f := range assess(v) {
+				got = append(got, f.CVE)
+				fix := octFix
+				if slices.Contains(november, f.CVE) {
+					fix = novFix
+				}
+				if w := fmt.Sprintf("8.%d.%d", minor, fix); f.FixedVersion == nil || *f.FixedVersion != w {
+					t.Errorf("%s %s: fixed_version = %v, want %s", v, f.CVE, f.FixedVersion, w)
+				}
+				if f.Assessment != "potentially_affected" {
+					t.Errorf("assessment = %s", f.Assessment)
+				}
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("%s: CVEs = %v, want %v", v, got, want)
+			}
 		}
 	}
 }
@@ -47,8 +55,8 @@ func TestPHPSupportedBranchBoundaries(t *testing.T) {
 func TestPHPLegacyAndVendorBanners(t *testing.T) {
 	for _, v := range []string{"5.4.45", "5.6.40", "7.4.33", "8.0.30", "8.1.34", "8.2.34-1ubuntu1"} {
 		f := assess(v)
-		if len(f) != 2 {
-			t.Errorf("%s: want 2 findings, got %d", v, len(f))
+		if len(f) != 4 {
+			t.Errorf("%s: want 4 findings, got %d", v, len(f))
 			continue
 		}
 		if !contains(f[0].Validation, "backports") {
@@ -70,8 +78,8 @@ func TestPHPUnrecognizedVersions(t *testing.T) {
 
 func TestPHPServerBannerAndDedupe(t *testing.T) {
 	f := AssessPHPCVE(map[string]string{"server": "Apache/2.4.65 php/8.4.26", "x-powered-by": "PHP/8.4.26"})
-	if len(f) != 2 {
-		t.Fatalf("want 2 deduped findings, got %d", len(f))
+	if len(f) != 4 {
+		t.Fatalf("want 4 deduped findings, got %d", len(f))
 	}
 }
 
@@ -116,7 +124,7 @@ func TestFetchSingleGETWithFindings(t *testing.T) {
 	if ep.Title == nil || *ep.Title != "Example Page" {
 		t.Errorf("title = %v", ep.Title)
 	}
-	if len(ep.PHPCVEFindings) != 2 {
+	if len(ep.PHPCVEFindings) != 4 {
 		t.Errorf("php findings = %d", len(ep.PHPCVEFindings))
 	}
 	if len(ep.SecurityHeaderFindings) == 0 {
@@ -131,7 +139,7 @@ func TestFetchStatusAndUnreachable(t *testing.T) {
 	}))
 	cand := candidateFor(t, srv)
 	ep := Fetch(context.Background(), Client(2*time.Second), cand, Checks{})
-	if !ep.Reachable || *ep.StatusCode != 403 || len(ep.PHPCVEFindings) != 2 {
+	if !ep.Reachable || *ep.StatusCode != 403 || len(ep.PHPCVEFindings) != 4 {
 		t.Errorf("403 should be a reachable response with findings: %+v", ep)
 	}
 	srv.Close()
