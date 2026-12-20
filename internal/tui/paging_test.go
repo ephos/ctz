@@ -90,13 +90,13 @@ func TestPagingMovesListWhenDetailFits(t *testing.T) {
 func TestWebServerShownAndConnectedOnlyToggle(t *testing.T) {
 	ws := "nginx/1.24.0"
 	r := model.TargetResult{Target: "a.example.com", IPAddress: "192.0.2.1", Resolved: true, Connected: true, WebServer: &ws}
-	for name, v := range map[string]string{"summary": renderSummary(nil, r, 100), "overview": renderOverview(r, nseRun{}, 100)} {
+	for name, v := range map[string]string{"summary": renderSummary(nil, r, 100, nil), "overview": renderOverview(r, nseRun{}, 100)} {
 		if !strings.Contains(ansi.ReplaceAllString(v, ""), "nginx/1.24.0") {
 			t.Errorf("%s does not show the web server:\n%s", name, v)
 		}
 	}
 	r.WebServer = nil
-	if strings.Contains(strings.ToLower(ansi.ReplaceAllString(renderSummary(nil, r, 100), "")), "web server") {
+	if strings.Contains(strings.ToLower(ansi.ReplaceAllString(renderSummary(nil, r, 100, nil), "")), "web server") {
 		t.Error("no web server line should show when none is known")
 	}
 

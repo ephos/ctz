@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"ctz/internal/config"
 	"ctz/internal/model"
@@ -27,25 +28,46 @@ func JSON(out *model.Output) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// Save writes connectivity-results.json into dir (or ./ when empty).
+// Filename is the results file name for a scan saved at t: the local time in
+// ISO 8601 basic format, whose lack of colons keeps it valid on every system.
+func Filename(t time.Time) string {
+	return config.JSONBasename + "-" + t.Format("20060102T150405Z0700") + ".json"
+}
+
+// Save writes the results into dir (or ./ when empty) under a new, dated name
+// and returns the path. It does not replace an earlier scan.
 func Save(out *model.Output, dir string) (string, error) {
-	data, err := JSON(out)
-	if err != nil {
-		return "", err
-	}
-	path := "./" + config.JSONFilename
+	name := Filename(time.Now())
+	path := "./" + name
 	if dir != "" {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return "", err
 		}
-		path = filepath.Join(strings.TrimRight(dir, "/"), config.JSONFilename)
+		path = filepath.Join(strings.TrimRight(dir, "/"), name)
+	}
+	// Two scans can finish in the same second.
+	stem := strings.TrimSuffix(path, ".json")
+	for n := 2; ; n++ {
+		if _, err := os.Lstat(path); err != nil {
+			break
+		}
+		path = fmt.Sprintf("%s-%d.json", stem, n)
+	}
+	return path, SaveAs(out, path)
+}
+
+// SaveAs writes the results to path, replacing the file if it exists.
+func SaveAs(out *model.Output, path string) error {
+	data, err := JSON(out)
+	if err != nil {
+		return err
 	}
 	// Results are reconnaissance data: readable by the owner only. WriteFile
 	// keeps the mode of a file that already exists, so tighten that too.
 	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return path, err
+		return err
 	}
-	return path, os.Chmod(path, 0o600)
+	return os.Chmod(path, 0o600)
 }
 
 // maxLoadBytes caps the size of a results file Load will read.

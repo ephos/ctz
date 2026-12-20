@@ -151,7 +151,7 @@ func TestSignOffAndWorklist(t *testing.T) {
 		t.Fatalf("no popup expected: picker=%v status=%q", m.picker, m.status)
 	}
 	m = press(press(press(m, tea.KeyDown), tea.KeyDown), tea.KeyDown) // d
-	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "? VERIFY PHP 8.2.10") || !strings.Contains(v, "? d.example.com") {
+	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "? Verify PHP 8.2.10") || !strings.Contains(v, "? d.example.com") {
 		t.Fatalf("unverified item should show as a question, not an alarm:\n%s", v)
 	}
 
@@ -174,7 +174,7 @@ func TestSignOffAndWorklist(t *testing.T) {
 	if verify.Status(r, verify.PHP) != verify.Patched {
 		t.Fatalf("sign-off not applied: %+v", r.Verification)
 	}
-	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "✓ PHP 8.2.10 PATCHED") || strings.Contains(v, "? VERIFY") || strings.Contains(v, "? d.example.com") {
+	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "✓ PHP 8.2.10 patched") || strings.Contains(v, "? Verify") || strings.Contains(v, "? d.example.com") {
 		t.Errorf("patched item should show as settled:\n%s", v)
 	}
 	if verify.Status(m.raw.Results[3], verify.PHP) != verify.Patched {
@@ -186,7 +186,7 @@ func TestSignOffAndWorklist(t *testing.T) {
 
 	// It is saved with the results, and remembered for the next scan.
 	m = typeKeys(m, "s")
-	data, err := os.ReadFile(filepath.Join(m.cfg.OutDir, "connectivity-results.json"))
+	data, err := os.ReadFile(m.openPath)
 	if err != nil || !strings.Contains(string(data), `"verification"`) || !strings.Contains(string(data), `"status": "patched"`) {
 		t.Errorf("saved JSON should include the sign-off: %v", err)
 	}
@@ -194,6 +194,13 @@ func TestSignOffAndWorklist(t *testing.T) {
 	next.showOutput(featureOutput())
 	if verify.Status(next.out.Results[3], verify.PHP) != verify.Patched {
 		t.Error("sign-off should carry over to a later scan")
+	}
+
+	// Saving again updates that file instead of adding another.
+	first := m.openPath
+	m = typeKeys(m, "s")
+	if saved, _ := filepath.Glob(filepath.Join(m.cfg.OutDir, "connectivity-results-*.json")); len(saved) != 1 || saved[0] != first {
+		t.Errorf("saved files = %v, want only %s", saved, first)
 	}
 
 	// Export.
@@ -213,7 +220,7 @@ func TestSignOffAndWorklist(t *testing.T) {
 	// Marking it vulnerable turns it red and reopens it; clearing resets it.
 	m = typeKeys(m, "vx")
 	m = press(m, tea.KeyEsc)
-	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "✗ PHP 8.2.10 VULNERABLE") {
+	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "✗ PHP 8.2.10 vulnerable") {
 		t.Errorf("vulnerable badge missing:\n%s", v)
 	}
 	m = typeKeys(m, "vu")
@@ -240,19 +247,179 @@ func TestOpenSavedResults(t *testing.T) {
 		t.Error("a missing file should be an error")
 	}
 
-	// From the form, ctrl+o opens the file in the output directory.
+	// From the form, ctrl+o lists the saved scans in the output directory.
 	f := newModel("")
 	f.showDeps = false
 	_, od := fieldByLabel(t, f.form, "Output directory")
 	od.input.SetValue(dir)
-	next, _ := f.Update(tea.KeyMsg{Type: tea.KeyCtrlO})
-	if got := next.(Model); got.phase != phaseResults || got.out == nil {
-		t.Errorf("ctrl+o should open the saved file: phase=%v err=%q", got.phase, got.form.err)
+	f = openBrowserKey(t, f)
+	if f.browser == nil || len(f.browser.files) == 0 || f.browser.files[0].Path != path {
+		t.Fatalf("ctrl+o should list the saved file: %+v", f.browser)
 	}
-	od.input.SetValue(t.TempDir())
-	next, _ = f.Update(tea.KeyMsg{Type: tea.KeyCtrlO})
-	if got := next.(Model); got.phase != phaseForm || !strings.Contains(got.form.err, "cannot open saved results") {
-		t.Errorf("a missing file should be reported on the form: %q", got.form.err)
+	if got := press(f, tea.KeyEnter); got.phase != phaseResults || got.out == nil || got.browser != nil {
+		t.Errorf("enter should open the file: phase=%v", got.phase)
+	}
+}
+
+// openBrowserKey presses ctrl+o and delivers the listing it starts.
+func openBrowserKey(t *testing.T, m Model) Model {
+	t.Helper()
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlO})
+	if cmd == nil {
+		t.Fatal("ctrl+o should start listing saved scans")
+	}
+	next, _ = next.Update(cmd())
+	return next.(Model)
+}
+
+func TestBrowseAndReviewAnOlderScan(t *testing.T) {
+	dir := t.TempDir()
+	latest, err := report.Save(featureOutput(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(latest)
+	old := filepath.Join(dir, "november", "acme.json")
+	os.MkdirAll(filepath.Dir(old), 0o700)
+	prev := featureOutput()
+	prev.Results = prev.Results[:3]
+	if err := report.SaveAs(prev, old); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-time.Hour)
+	os.Chtimes(old, past, past)
+	os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"name":"x"}`), 0o600)
+	os.WriteFile(filepath.Join(dir, "broken.json"), []byte(`{`), 0o600)
+
+	m := newModel("")
+	m.showDeps = false
+	if err := m.openSaved(latest); err != nil {
+		t.Fatal(err)
+	}
+	m = openBrowserKey(t, m)
+	var paths []string
+	for _, f := range m.browser.files {
+		paths = append(paths, f.Path)
+	}
+	if strings.Join(paths, ",") != latest+","+old {
+		t.Fatalf("listed %v, want the two scans, newest first", paths)
+	}
+	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "acme.json") || !strings.Contains(v, "3 target(s) · 1 critical") {
+		t.Errorf("popup:\n%s", v)
+	}
+	m = press(press(m, tea.KeyDown), tea.KeyEnter)
+	if len(m.out.Results) != 3 || m.browser != nil {
+		t.Fatalf("older scan not opened: %d targets", len(m.out.Results))
+	}
+
+	// Saving goes back to the opened file and leaves the latest scan alone.
+	m = typeKeys(m, "s")
+	if after, _ := os.ReadFile(latest); string(after) != string(before) {
+		t.Error("saving an older scan must not replace the latest one")
+	}
+	if !strings.Contains(m.status, "acme.json") {
+		t.Errorf("status = %q", m.status)
+	}
+
+	// A path can be typed; a bad one is reported in the popup.
+	m = typeKeys(openBrowserKey(t, m), "/")
+	m.browser.input.SetValue(filepath.Join(dir, "missing.json"))
+	m = press(m, tea.KeyEnter)
+	if m.browser == nil || !strings.Contains(m.browser.err, "cannot open") {
+		t.Fatal("a missing file should be reported in the popup")
+	}
+	m.browser.input.SetValue(latest)
+	if m = press(m, tea.KeyEnter); len(m.out.Results) != 4 {
+		t.Error("a typed path should open")
+	}
+}
+
+func TestPrioritiesFilter(t *testing.T) {
+	m := featureModel(t)
+	for _, out := range []*model.Output{m.out, m.raw} {
+		out.PrioritizationHint = append(out.PrioritizationHint,
+			model.Hint{Target: "https://d.example.com/login", SeverityHint: "high", Category: "PHP CVE Exposure", Reason: "php"},
+			model.Hint{Target: "https://d.example.com", SeverityHint: "low", Category: "HTTP Security Headers", Reason: "csp"},
+			model.Hint{Target: "http://a.example.com:8080", SeverityHint: "low", Category: "HTTP Security Headers", Reason: "csp"},
+			model.Hint{Target: "cdn.example.net:443", SeverityHint: "high", Category: "nuclei", Reason: "elsewhere"})
+	}
+	m = typeKeys(m, "p")
+	v := ansi.ReplaceAllString(m.View(), "")
+	for _, want := range []string{"CRITICAL", "PHP CVE Exposure", "2 finding(s) on 2 target(s)", "1 more on hosts"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("popup lacks %q:\n%s", want, v)
+		}
+	}
+	// Rows: CRITICAL, rdp, HIGH, PHP, LOW, headers, tls.
+	m = typeKeys(m, "jjj ")
+	if got := listedNames(m); got != "d" {
+		t.Errorf("PHP filter = %s", got)
+	}
+	m = typeKeys(m, "kkk ") // the whole critical severity as well
+	if got := listedNames(m); got != "c,d" {
+		t.Errorf("critical + PHP = %s", got)
+	}
+	m = press(m, tea.KeyEnter)
+	if v := m.View(); m.priorities != nil || !strings.Contains(v, "showing 2 of 4 · critical rdp + high PHP CVE Exposure") {
+		t.Errorf("header should name the filter:\n%s", v)
+	}
+
+	// The Hints tab follows the filter.
+	m = typeKeys(press(m, tea.KeyDown), "5")
+	if v := ansi.ReplaceAllString(m.detail.View(), ""); !strings.Contains(v, "Showing 1 of 2 hints") || strings.Contains(v, "csp") {
+		t.Errorf("hints tab:\n%s", v)
+	}
+
+	// Once signed off as patched, the finding is no longer a priority.
+	m = press(typeKeys(m, "vp"), tea.KeyEsc)
+	if got := listedNames(m); got != "c" {
+		t.Errorf("after sign-off = %s", got)
+	}
+	m = press(typeKeys(m, "pu"), tea.KeyEsc)
+	if got := listedNames(m); got != "a,b,c,d" {
+		t.Errorf("cleared = %s", got)
+	}
+}
+
+func TestFilterBySeverity(t *testing.T) {
+	// Number keys pick a severity directly, and add up.
+	m := typeKeys(featureModel(t), "p1")
+	if got := listedNames(m); got != "c" {
+		t.Errorf("critical = %s", got)
+	}
+	m = typeKeys(m, "4")
+	if got := listedNames(m); got != "a,c" {
+		t.Errorf("critical + low = %s", got)
+	}
+	m = typeKeys(m, "1") // again takes it out
+	if got := listedNames(m); got != "a" {
+		t.Errorf("low = %s", got)
+	}
+	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "[x] 4 LOW") || !strings.Contains(v, "[ ] 3 MEDIUM") {
+		t.Errorf("popup:\n%s", v)
+	}
+	m = press(m, tea.KeyEnter)
+	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "Findings (1 of 1, filtered)") {
+		t.Errorf("the Summary tab should follow the filter:\n%s", v)
+	}
+
+	// Enter alone picks the highlighted row, but not after clearing.
+	if got := listedNames(press(typeKeys(featureModel(t), "p"), tea.KeyEnter)); got != "c" {
+		t.Errorf("enter on critical = %s", got)
+	}
+	if got := listedNames(press(typeKeys(m, "pu"), tea.KeyEnter)); got != "a,b,c,d" {
+		t.Errorf("cleared = %s", got)
+	}
+}
+
+func TestHintHost(t *testing.T) {
+	for in, want := range map[string]string{
+		"a.example.com": "a.example.com", "http://A.example.com:8080/x": "a.example.com",
+		"a.example.com:443": "a.example.com", "2001:db8::1": "2001:db8::1", "https://[2001:db8::1]:8443": "2001:db8::1",
+	} {
+		if got := hintHost(in); got != want {
+			t.Errorf("hintHost(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 

@@ -154,7 +154,9 @@ Differences from the script:
   redirect response itself is recorded. The script follows redirects anywhere.
 - Domains and discovered names must be plain DNS names; anything else is
   rejected or dropped. Lines starting with `#` in a domains file are comments.
-- `connectivity-results.json` is written with mode `0600`.
+- Each scan is saved to its own file, named with the local date and time in ISO
+  8601 basic format: `connectivity-results-20261219T170512-0500.json`. Earlier
+  scans are never replaced. Files are written with mode `0600`.
 - The TUI strips terminal control characters from text that came from scanned
   hosts. The saved JSON keeps the original values.
 
@@ -290,12 +292,14 @@ is a single bar. `tab` reviews finished targets; `esc` cancels.
 | `pgup/pgdn` | scroll the detail pane; when the detail fits, page the target list |
 | `[` / `]` | narrow / widen the target list |
 | `/` | search targets by name, address, web server or open port; `enter` keeps the filter, `esc` clears it |
+| `p` | priorities: findings counted by severity and category, to filter by (see below) |
 | `f` | list only flagged targets: a high or critical finding, or something still to verify |
 | `c` | hide targets that did not resolve or have no open ports |
 | `o` | sort by worst finding instead of by name |
 | `v` | sign off a finding on the selected target (see below) |
 | `e` | export the worklist to `ctz-worklist.md` and `ctz-worklist.csv` in the output directory |
-| `s` | save JSON |
+| `ctrl+o` | open a saved scan |
+| `s` | save JSON; saving again updates the same file |
 | `n` | new scan |
 | `d` | dependency check |
 | `q` | quit |
@@ -304,18 +308,29 @@ Long target names are truncated with `…` rather than wrapped; widen the list
 with `]` to see more. The header shows which filters are on and how many
 targets they leave.
 
+#### Filtering by priority
+
+`p` summarizes the scan's `prioritization_hints`: how many findings there are of
+each severity and category, and on how many targets. `1`–`5` select a whole
+severity, critical to info, and can be combined; `space` selects the highlighted
+severity or category; `u` clears the selection. `enter` closes the popup, first
+selecting the highlighted row if nothing is selected. Only targets with at least
+one selected finding stay in the list, and the **Summary** findings and the
+**Hints** tab show just those findings. It combines with `/`, `f` and `c`. Findings signed off as patched or
+accepted are not counted.
+
 #### Findings that need checking on the server
 
 The PHP, Node2Shell and NemesIIS checks read banners. They can say "this server
 may be affected" but not whether it is patched, so the TUI treats them as
 questions rather than alarms:
 
-| State | Badge | How it gets there |
+| State | Shown as | How it gets there |
 | --- | --- | --- |
-| to verify | amber `? VERIFY PHP 8.2.10` | the scan flagged it |
-| patched | green `✓ PHP 8.2.10 PATCHED` | `v`, then `p` |
-| accepted | grey `PHP 8.2.10 ACCEPTED` | `v`, then `a` (risk accepted or not applicable) |
-| vulnerable | red `✗ PHP 8.2.10 VULNERABLE` | `v`, then `x` |
+| to verify | amber `? Verify PHP 8.2.10` | the scan flagged it |
+| patched | green `✓ PHP 8.2.10 patched` | `v`, then `p` |
+| accepted | grey `– PHP 8.2.10 accepted` | `v`, then `a` (risk accepted or not applicable) |
+| vulnerable | red `✗ PHP 8.2.10 vulnerable` | `v`, then `x` |
 
 `v` opens a popup for the selected target that also says what to run on the
 server to settle each item; `u` clears a sign-off. A target with something
@@ -332,17 +347,21 @@ with the steps to verify them. `e` exports it as a Markdown checklist and a CSV.
 
 #### Opening saved results
 
-`ctz tui --open path/to/connectivity-results.json` shows a saved scan without
-rescanning. On the form, `ctrl+o` opens the file in the output directory when
-no scan has run in this session.
+`ctz tui --open path/to/results.json` shows a saved scan without
+rescanning. `ctrl+o` on the results screen lists saved scans to choose from,
+newest file first, with their date, targets and worst findings. On the form it
+does the same, or returns to this session's results if there are any.
+
+The list covers the output directory, the working directory and the folders
+directly inside them, under any `.json` name. `/` takes the path of another file
+or folder.
 
 The first tab, **Summary**, is an at-a-glance view for the selected target. It
 exists only in the TUI and is not part of the JSON output. From top to bottom:
 
-- a badge row: connected or not, certificate state (valid / needs attention /
-  expired), WAF, the PHP banner version, one badge per finding that needs
-  checking on the server (amber until signed off), and finding counts by
-  severity
+- two status lines: the server's state (connected or not, certificate, WAF, PHP
+  banner version), then what needs attention (each finding to check on the
+  server, amber until signed off, and finding counts by severity)
 - **Open ports** as chips; ports flagged by the exposure hints (RDP, SMB,
   databases and so on) are coloured amber or red
 - **TLS** per certificate: subject, issuer, a lifetime gauge with days left or
@@ -353,6 +372,10 @@ exists only in the TUI and is not part of the JSON output. From top to bottom:
   title, redirect target and a security-header score gauge
 - **Findings**: the top prioritization hints for the target, scan issues, and
   how many NSE scripts errored
+
+"WAF possible" means `wafw00f` saw attack-like requests answered differently but
+could not name a product. An ordinary web server can cause that, so confirm it.
+The JSON has `"detected": true` with the product `unknown`.
 
 Card borders turn amber or red when something in them needs attention. The
 Summary only repeats data already collected, so sections for features that

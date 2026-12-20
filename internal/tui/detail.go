@@ -49,16 +49,16 @@ func nseRunFromOutput(out *model.Output) nseRun {
 	return n
 }
 
-func renderDetail(out *model.Output, r model.TargetResult, tab, width int) string {
+func renderDetail(out *model.Output, r model.TargetResult, tab, width int, filter map[hintKey]bool) string {
 	switch tab {
 	case 0:
-		return renderSummary(out, r, width)
+		return renderSummary(out, r, width, filter)
 	case 2:
 		return renderTLS(r)
 	case 3:
 		return renderHTTP(r)
 	case 4:
-		return renderHints(out, r)
+		return renderHints(out, r, width, filter)
 	case 5:
 		return renderWorklist(out, r.Target, width)
 	}
@@ -91,7 +91,7 @@ func renderOverview(r model.TargetResult, nr nseRun, width int) string {
 	if r.WAF.Checked {
 		w := "none detected"
 		if r.WAF.Detected {
-			w = strings.Join(r.WAF.Products, ", ")
+			w = wafText(r)
 		}
 		kv(&b, "WAF", w)
 	}
@@ -419,24 +419,41 @@ func renderHTTP(r model.TargetResult) string {
 	return b.String()
 }
 
-func renderHints(out *model.Output, r model.TargetResult) string {
+// renderHints lists the target's hints, worst first. A non-empty filter keeps
+// only the chosen kinds of open finding.
+func renderHints(out *model.Output, r model.TargetResult, width int, filter map[hintKey]bool) string {
 	var b strings.Builder
-	n := 0
-	for _, h := range out.PrioritizationHint {
-		if h.Target != r.Target && !strings.Contains(h.Target, "://"+r.Target) {
-			continue
+	all := targetHints(out, r.Target)
+	shown := all
+	if len(filter) > 0 {
+		shown = nil
+		for _, h := range openHints(r, all) {
+			if filter[keyOf(h)] {
+				shown = append(shown, h)
+			}
 		}
-		n++
+		b.WriteString(styleSubtle.Render(fmt.Sprintf("Showing %d of %d hints · p changes the filter", len(shown), len(all))) + "\n\n")
+	}
+	if len(all) == 0 {
+		return styleSubtle.Render("No prioritization hints for this target.")
+	}
+	for _, h := range shown {
 		port := ""
 		if h.Port != nil {
 			port = fmt.Sprintf(":%d", *h.Port)
 		}
+		if settled(r, h) {
+			port += " (signed off)"
+		}
 		fmt.Fprintf(&b, "%s %s%s\n", severityStyle(h.SeverityHint).Render("["+h.SeverityHint+"]"),
 			lipgloss.NewStyle().Bold(true).Render(h.Category), styleSubtle.Render(port))
-		fmt.Fprintf(&b, "  %s\n  %s\n\n", h.Reason, styleSubtle.Render(h.Validation))
-	}
-	if n == 0 {
-		return styleSubtle.Render("No prioritization hints for this target.")
+		for _, l := range strings.Split(xansi.Wrap(h.Reason, max(20, width-4), ""), "\n") {
+			b.WriteString("  " + l + "\n")
+		}
+		for _, l := range strings.Split(xansi.Wrap(h.Validation, max(20, width-4), ""), "\n") {
+			b.WriteString("  " + styleSubtle.Render(l) + "\n")
+		}
+		b.WriteString("\n")
 	}
 	return b.String()
 }

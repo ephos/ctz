@@ -44,7 +44,7 @@ func TestNode2ShellInResults(t *testing.T) {
 	}
 	r := model.TargetResult{Target: "a.example.com", Resolved: true, Connected: true,
 		HTTP: model.HTTPResult{Checked: true, Endpoints: []model.HTTPEndpoint{ep("Node.js/22.23.4"), ep("Node.js/22.23.3")}}}
-	for name, v := range map[string]string{"summary": renderSummary(nil, r, 100), "overview": renderOverview(r, nseRun{}, 100), "http": renderHTTP(r)} {
+	for name, v := range map[string]string{"summary": renderSummary(nil, r, 100, nil), "overview": renderOverview(r, nseRun{}, 100), "http": renderHTTP(r)} {
 		if v = ansi.ReplaceAllString(v, ""); !strings.Contains(v, "Node.js 22.23.3 potentially affected by CVE-2026-111497") {
 			t.Errorf("%s does not show the affected version:\n%s", name, v)
 		}
@@ -60,7 +60,7 @@ func TestNemesIISInResults(t *testing.T) {
 	n := httpev.AssessNemesIIS(true, nil, nil, "Microsoft IIS httpd 8.5")
 	r := model.TargetResult{Target: "a.example.com", Resolved: true, Connected: true, HTTP: model.HTTPResult{Checked: true,
 		Endpoints: []model.HTTPEndpoint{{URL: "https://a.example.com", Port: 443, Reachable: true, StatusCode: &ok, NemesIIS: &n}}}}
-	for name, v := range map[string]string{"summary": renderSummary(nil, r, 100), "overview": renderOverview(r, nseRun{}, 100), "http": renderHTTP(r)} {
+	for name, v := range map[string]string{"summary": renderSummary(nil, r, 100, nil), "overview": renderOverview(r, nseRun{}, 100), "http": renderHTTP(r)} {
 		if v = ansi.ReplaceAllString(v, ""); !strings.Contains(v, "IIS found: verify CVE-2026-142748 patch (pre-2016 server") {
 			t.Errorf("%s does not show the IIS finding:\n%s", name, v)
 		}

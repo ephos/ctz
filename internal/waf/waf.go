@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -170,21 +169,33 @@ func requestURL(host string, port int, scheme string) string {
 	return httpev.EndpointURL(host, port, scheme)
 }
 
-func serverHeader(ctx context.Context, url string) string {
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
-	if err != nil {
-		return ""
+// Unknown is the product recorded when wafw00f's generic detection fires: the
+// server answered attack-like requests differently, but matched no known WAF.
+const Unknown = "unknown"
+
+// Named returns the WAFs identified by name on r. It is empty when nothing was
+// detected or the detection was only generic. Results saved by earlier versions
+// recorded the endpoint's Server header for a generic detection; those are
+// left out too.
+func Named(r model.TargetResult) []string {
+	servers := map[string]bool{Unknown: true}
+	for _, e := range r.HTTP.Endpoints {
+		if e.Server != nil {
+			servers[strings.TrimSpace(*e.Server)] = true
+		}
 	}
-	req.Header.Set("User-Agent", "connectivity-test-zone")
-	client := httpev.Client(5 * time.Second)
-	// The header wanted is this endpoint's own; never follow it elsewhere.
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := client.Do(req)
-	if err != nil {
-		return ""
+	if r.WebServer != nil {
+		for _, s := range strings.Split(*r.WebServer, ", ") {
+			servers[s] = true
+		}
 	}
-	defer resp.Body.Close()
-	return normalizeProduct(resp.Header.Get("Server"))
+	var out []string
+	for _, p := range r.WAF.Products {
+		if !servers[p] {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func scanEndpoint(ctx context.Context, run execx.Runner, host string, port int, scheme string) model.WAFEndpoint {
@@ -205,11 +216,7 @@ func scanEndpoint(ctx context.Context, run execx.Runner, host string, port int, 
 	}
 	detected, products := Detection(payload)
 	if detected && len(products) == 0 {
-		if sh := serverHeader(ctx, reqURL); sh != "" {
-			products = []string{sh}
-		} else {
-			products = []string{"unknown"}
-		}
+		products = []string{Unknown}
 	}
 	if products == nil {
 		products = []string{}

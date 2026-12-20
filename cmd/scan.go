@@ -87,7 +87,7 @@ func addScanFlags(c *cobra.Command, cfg *config.Config) {
 	f.BoolVar(&cfg.EnumerateFirst, "enumerate-first", false, "enumerate every zone before scanning any target (default: scan a zone's targets as soon as it is enumerated)")
 	f.Float64Var(&cfg.RateDelay, "rate-delay", 0, "delay in seconds between optional evidence requests")
 	f.StringVarP(&cfg.Ports, "ports", "p", cfg.Ports, "comma-separated ports to test")
-	f.BoolVar(&cfg.OutJSON, "outjson", false, "save JSON output to connectivity-results.json (-oj)")
+	f.BoolVar(&cfg.OutJSON, "outjson", false, "save JSON output to connectivity-results-<ISO 8601 date and time>.json (-oj)")
 	f.BoolVar(&cfg.Resume, "resume", false, "continue an unfinished scan from the checkpoint in the output directory; starts a new scan when there is none")
 	f.BoolVar(&cfg.Restart, "restart", false, "discard the checkpoint of an unfinished scan and start again")
 	f.BoolVar(&cfg.ConnectedOnly, "connected-only", false, "leave targets that did not resolve or have no open ports out of the results (-co)")

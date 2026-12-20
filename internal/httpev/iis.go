@@ -63,10 +63,10 @@ func AssessNemesIIS(reachable bool, h http.Header, body []byte, product string) 
 	if v := h.Get("X-AspNetMvc-Version"); v != "" {
 		add(IISAspNet, "x-aspnetmvc-version", v)
 	}
-	for _, c := range (&http.Response{Header: h}).Cookies() {
-		// Only the name is recorded: the value can be a live session.
-		if n := strings.ToLower(c.Name); n == "asp.net_sessionid" || n == ".aspxauth" {
-			add(IISAspNet, "cookie", c.Name)
+	for _, name := range cookieNames(h) {
+		switch strings.ToLower(name) {
+		case "asp.net_sessionid", ".aspxauth", ".aspxanonymous":
+			add(IISAspNet, "cookie", name)
 		}
 	}
 	if viewStateRe.Match(body) {

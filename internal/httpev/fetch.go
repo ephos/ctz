@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -114,6 +115,7 @@ var selectedHeaders = []string{
 	"Referrer-Policy", "Permissions-Policy", "Cross-Origin-Opener-Policy", "Cross-Origin-Embedder-Policy",
 	"Cross-Origin-Resource-Policy", "Access-Control-Allow-Origin", "Access-Control-Allow-Credentials",
 	"Cache-Control", "X-Powered-By", "X-Node-Version", "X-Nodejs-Version",
+	"X-AspNet-Version", "X-AspNetMvc-Version",
 }
 
 // SelectedHeaderValues extracts the headers recorded in the "headers" object.
@@ -123,7 +125,24 @@ func SelectedHeaderValues(h http.Header) *model.Ordered[*string] {
 		v := h.Get(name)
 		o.Set(strings.ToLower(name), model.Str(v))
 	}
+	o.Set("set-cookie-names", model.Str(strings.Join(cookieNames(h), ", ")))
 	return o
+}
+
+// cookieNames lists the distinct names in Set-Cookie, sorted. Values are never
+// returned, as they can be live sessions; a cookie without "=" is skipped
+// because its text may be a value.
+func cookieNames(h http.Header) []string {
+	var names []string
+	for _, c := range h.Values("Set-Cookie") {
+		pair, _, _ := strings.Cut(c, ";")
+		name, _, ok := strings.Cut(pair, "=")
+		if name = strings.TrimSpace(name); ok && name != "" && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 // Client returns an HTTP client that tolerates untrusted certificates.

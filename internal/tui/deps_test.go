@@ -466,9 +466,9 @@ func TestSummaryTab(t *testing.T) {
 		{Target: "shop.example.com", SeverityHint: "low", Category: "tls", Reason: "cert"},
 		{Target: "other.example.com", SeverityHint: "high", Category: "elsewhere", Reason: "not ours"},
 	}}
-	v := ansi.ReplaceAllString(renderDetail(out, r, 0, 100), "")
+	v := ansi.ReplaceAllString(renderDetail(out, r, 0, 100, nil), "")
 	for _, want := range []string{
-		"● CONNECTED", "✗ CERT EXPIRED", "WAF Cloudflare", "? VERIFY PHP 8.2.10", "2 HIGH", "1 LOW",
+		"● Connected", "✗ Cert expired", "WAF Cloudflare", "? Verify PHP 8.2.10", "2 high", "1 low",
 		"Open ports (3)", "‹80 http›", "‹443 https›", "‹3389 ms-wbt-server›",
 		"shop.example.com", "port 443", "Let's Encrypt (R11)", "EXPIRED 3 days ago", "✓ covers shop.example.com", "(2 name(s))",
 		"other.example.com", "port 8443", "40 days left", "✗ does not cover shop.example.com",
@@ -495,7 +495,7 @@ func TestSummaryTab(t *testing.T) {
 
 func TestSummaryFitsNarrowPane(t *testing.T) {
 	r := summaryTarget()
-	v := ansi.ReplaceAllString(renderSummary(&model.Output{}, r, 60), "")
+	v := ansi.ReplaceAllString(renderSummary(&model.Output{}, r, 60, nil), "")
 	for _, line := range strings.Split(v, "\n") {
 		if w := lipgloss.Width(line); w > 60 {
 			t.Errorf("line is %d columns in a 60-wide pane: %q", w, line)
@@ -532,29 +532,29 @@ func TestSummaryCertStates(t *testing.T) {
 	check := func(name string, c model.TLSCertificate, want string) {
 		r := base
 		r.TLSCertificates = []model.TLSCertificate{c}
-		if v := ansi.ReplaceAllString(renderSummary(nil, r, 100), ""); !strings.Contains(v, want) {
+		if v := ansi.ReplaceAllString(renderSummary(nil, r, 100, nil), ""); !strings.Contains(v, want) {
 			t.Errorf("%s: missing %q:\n%s", name, want, v)
 		}
 	}
 	ok := model.TLSCertificate{Ports: []int{443}, Subject: "commonName=a.example.com", Issuer: "commonName=CA", SubjectAlternativeNames: []string{"a.example.com"}, DaysUntilExpiration: days(60)}
-	check("valid", ok, "✓ CERT VALID")
+	check("valid", ok, "✓ Cert valid")
 	soon := ok
 	soon.ExpiresSoon, soon.DaysUntilExpiration = true, days(5)
 	check("soon", soon, "expires in 5 days")
 	self := ok
 	self.Issuer = self.Subject
-	check("self-signed", self, "SELF-SIGNED")
+	check("self-signed", self, "self-signed")
 }
 
 func TestSummaryEmptyStates(t *testing.T) {
 	r := model.TargetResult{Target: "x.example.com", IPAddress: "192.0.2.1", Resolved: true}
-	v := ansi.ReplaceAllString(renderSummary(nil, r, 100), "")
-	for _, want := range []string{"○ NO OPEN PORTS", "NO TLS", "none", "no certificate observed", "none identified", "not checked", "nothing flagged"} {
+	v := ansi.ReplaceAllString(renderSummary(nil, r, 100, nil), "")
+	for _, want := range []string{"○ No open ports", "No TLS", "none", "no certificate observed", "none identified", "not checked", "nothing flagged"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("missing %q:\n%s", want, v)
 		}
 	}
-	if v := ansi.ReplaceAllString(renderSummary(nil, model.TargetResult{Target: "gone.example.com"}, 100), ""); !strings.Contains(v, "Did not resolve") {
+	if v := ansi.ReplaceAllString(renderSummary(nil, model.TargetResult{Target: "gone.example.com"}, 100, nil), ""); !strings.Contains(v, "Did not resolve") {
 		t.Errorf("unresolved target: %s", v)
 	}
 }

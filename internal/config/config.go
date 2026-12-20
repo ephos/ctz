@@ -26,7 +26,7 @@ const (
 	DefaultZapSpiderMinutes  = 1
 	DefaultZapTimeoutMinutes = 5
 	DefaultZapMaxEndpoints   = 10
-	JSONFilename             = "connectivity-results.json"
+	JSONBasename             = "connectivity-results"
 	NmapTimeoutSeconds       = 60
 	Wafw00fTimeoutSeconds    = 30
 )

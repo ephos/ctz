@@ -18,7 +18,7 @@ func newTUICmd() *cobra.Command {
 		Use:   "tui",
 		Short: "Interactive terminal UI: configure, run, and browse a scan",
 		Example: `  ctz tui
-  ctz tui --open ./results/connectivity-results.json
+  ctz tui --open ./results/connectivity-results-20261219T170512-0500.json
   ctz tui --resume`,
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
