@@ -468,7 +468,7 @@ func TestSummaryTab(t *testing.T) {
 	}}
 	v := ansi.ReplaceAllString(renderDetail(out, r, 0, 100, nil), "")
 	for _, want := range []string{
-		"● Connected", "✗ Cert expired", "WAF Cloudflare", "? Verify PHP 8.2.10", "2 high", "1 low",
+		"● CONNECTED", "✗ CERT EXPIRED", "WAF Cloudflare", "? VERIFY PHP 8.2.10", "•   2 high", "•   1 low",
 		"Open ports (3)", "‹80 http›", "‹443 https›", "‹3389 ms-wbt-server›",
 		"shop.example.com", "port 443", "Let's Encrypt (R11)", "EXPIRED 3 days ago", "✓ covers shop.example.com", "(2 name(s))",
 		"other.example.com", "port 8443", "40 days left", "✗ does not cover shop.example.com",
@@ -537,19 +537,19 @@ func TestSummaryCertStates(t *testing.T) {
 		}
 	}
 	ok := model.TLSCertificate{Ports: []int{443}, Subject: "commonName=a.example.com", Issuer: "commonName=CA", SubjectAlternativeNames: []string{"a.example.com"}, DaysUntilExpiration: days(60)}
-	check("valid", ok, "✓ Cert valid")
+	check("valid", ok, "✓ CERT VALID")
 	soon := ok
 	soon.ExpiresSoon, soon.DaysUntilExpiration = true, days(5)
 	check("soon", soon, "expires in 5 days")
 	self := ok
 	self.Issuer = self.Subject
-	check("self-signed", self, "self-signed")
+	check("self-signed", self, "SELF-SIGNED")
 }
 
 func TestSummaryEmptyStates(t *testing.T) {
 	r := model.TargetResult{Target: "x.example.com", IPAddress: "192.0.2.1", Resolved: true}
 	v := ansi.ReplaceAllString(renderSummary(nil, r, 100, nil), "")
-	for _, want := range []string{"○ No open ports", "No TLS", "none", "no certificate observed", "none identified", "not checked", "nothing flagged"} {
+	for _, want := range []string{"○ NO OPEN PORTS", "NO TLS", "none", "no certificate observed", "none identified", "not checked", "nothing flagged"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("missing %q:\n%s", want, v)
 		}

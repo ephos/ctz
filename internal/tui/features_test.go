@@ -151,7 +151,7 @@ func TestSignOffAndWorklist(t *testing.T) {
 		t.Fatalf("no popup expected: picker=%v status=%q", m.picker, m.status)
 	}
 	m = press(press(press(m, tea.KeyDown), tea.KeyDown), tea.KeyDown) // d
-	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "? Verify PHP 8.2.10") || !strings.Contains(v, "? d.example.com") {
+	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "? VERIFY PHP 8.2.10") || !strings.Contains(v, "? d.example.com") {
 		t.Fatalf("unverified item should show as a question, not an alarm:\n%s", v)
 	}
 
@@ -174,7 +174,7 @@ func TestSignOffAndWorklist(t *testing.T) {
 	if verify.Status(r, verify.PHP) != verify.Patched {
 		t.Fatalf("sign-off not applied: %+v", r.Verification)
 	}
-	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "✓ PHP 8.2.10 patched") || strings.Contains(v, "? Verify") || strings.Contains(v, "? d.example.com") {
+	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "✓ PHP 8.2.10 PATCHED") || strings.Contains(v, "? VERIFY") || strings.Contains(v, "? d.example.com") {
 		t.Errorf("patched item should show as settled:\n%s", v)
 	}
 	if verify.Status(m.raw.Results[3], verify.PHP) != verify.Patched {
@@ -220,7 +220,7 @@ func TestSignOffAndWorklist(t *testing.T) {
 	// Marking it vulnerable turns it red and reopens it; clearing resets it.
 	m = typeKeys(m, "vx")
 	m = press(m, tea.KeyEsc)
-	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "✗ PHP 8.2.10 vulnerable") {
+	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "✗ PHP 8.2.10 VULNERABLE") {
 		t.Errorf("vulnerable badge missing:\n%s", v)
 	}
 	m = typeKeys(m, "vu")
@@ -409,6 +409,31 @@ func TestFilterBySeverity(t *testing.T) {
 	}
 	if got := listedNames(press(typeKeys(m, "pu"), tea.KeyEnter)); got != "a,b,c,d" {
 		t.Errorf("cleared = %s", got)
+	}
+}
+
+func TestListMarkers(t *testing.T) {
+	m := featureModel(t)
+	m.raw.PrioritizationHint = append(m.raw.PrioritizationHint,
+		model.Hint{Target: "https://d.example.com", SeverityHint: "high", Category: "PHP CVE Exposure"},
+		model.Hint{Target: "https://d.example.com", SeverityHint: "medium", Category: "tls"})
+	m.showOutput(m.raw)
+	if got := strings.Join(m.worst, ","); got != "low,,critical,high" {
+		t.Errorf("worst severities = %s", got)
+	}
+	for i, want := range []string{"●", "○", "●", "?"} {
+		if got := ansi.ReplaceAllString(marker(m.out.Results[i], m.worst[i]), ""); got != want {
+			t.Errorf("marker %d = %s, want %s", i, got, want)
+		}
+	}
+	if v := ansi.ReplaceAllString(m.View(), ""); !strings.Contains(v, "? to verify (v)") {
+		t.Errorf("legend missing:\n%s", v)
+	}
+	// Signing off the PHP finding leaves the medium one as the worst.
+	m = press(press(press(m, tea.KeyDown), tea.KeyDown), tea.KeyDown)
+	m = press(typeKeys(m, "vp"), tea.KeyEsc)
+	if got := ansi.ReplaceAllString(marker(m.out.Results[3], m.worst[3]), ""); m.worst[3] != "medium" || got != "●" {
+		t.Errorf("after sign-off: %s %s", m.worst[3], got)
 	}
 }
 

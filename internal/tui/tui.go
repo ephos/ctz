@@ -101,6 +101,7 @@ type Model struct {
 	view       []int
 	viewOut    *model.Output // the results view was computed from
 	viewLen    int           // and how many targets they held then
+	worst      []string      // worst open severity of each result then, "" for none
 	search     textinput.Model
 	searching  bool // the search box has the keyboard
 	flagged    bool // list only targets with a high finding or an open item
@@ -772,7 +773,7 @@ func (m Model) viewRunning(title string) string {
 	if m.browse && m.out != nil && len(m.out.Results) > 0 {
 		hdr := fmt.Sprintf("%s  %s", title, styleSubtle.Render(fmt.Sprintf("scan running · %d/%d targets finished", len(m.out.Results), m.total)))
 		return hdr + "\n\n" + m.resultsBody() + "\n" +
-			m.searchLine() + m.helpLine("tab/esc back to live scan · ↑/↓ target · ←/→ tab · pgup/pgdn scroll · p priorities · / search · f flagged · c connected · o sort · v sign off")
+			m.searchLine() + m.legend() + "\n" + m.helpLine("tab/esc back to live scan · ↑/↓ target · ←/→ tab · pgup/pgdn scroll · p priorities · / search · f flagged · c connected · o sort · v sign off")
 	}
 	var b strings.Builder
 	b.WriteString(title + "\n\n")
@@ -1007,7 +1008,7 @@ func (m Model) viewResults(title string) string {
 		hdrInfo += " · " + f
 	}
 	hdr := xansi.Truncate(fmt.Sprintf("%s  %s", title, styleSubtle.Render(hdrInfo)), max(20, m.width-1), "…")
-	foot := m.searchLine() + m.helpLine("↑/↓ target · ←/→ tab · pgup/pgdn scroll · p priorities · / search · f flagged · c connected · o sort · v sign off · e export") + "\n" +
+	foot := m.searchLine() + m.legend() + "\n" + m.helpLine("↑/↓ target · ←/→ tab · pgup/pgdn scroll · p priorities · / search · f flagged · c connected · o sort · v sign off · e export") + "\n" +
 		m.helpLine("ctrl+o open saved scan · [/] resize list · s save JSON · n new scan · d deps · q quit")
 	if m.status != "" {
 		foot = xansi.Truncate(m.status, max(20, m.width-1), "…") + "\n" + foot
@@ -1025,22 +1026,16 @@ func (m Model) resultsBody() string {
 	}
 	var rows []string
 	view := m.listed()
+	worst := m.worst
+	if len(worst) != len(m.out.Results) {
+		worst = worstSeverities(m.out)
+	}
 	for i := start; i < len(view) && i < start+listRows; i++ {
 		r := m.out.Results[view[i]]
-		dot := styleSubtle.Render("○")
-		switch {
-		case r.Connected:
-			dot = styleGood.Render("●")
-		case r.Resolved:
-			dot = styleWarn.Render("●")
-		}
+		dot := marker(r, worst[view[i]])
 		// Pane content is lw-2 wide (padding); the marker, dot and space take 3.
 		name := xansi.Truncate(r.Target, lw-5, "…")
 		line := dot + " " + name
-		if verify.OpenCount(r) > 0 { // something here still needs checking
-			dot = styleWarn.Render("?")
-		}
-		line = dot + " " + name
 		if i == m.cursor {
 			line = styleSelected.Render("▌") + dot + " " + styleSelected.Render(name)
 		} else {
