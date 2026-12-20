@@ -304,6 +304,11 @@ is a single bar. `tab` reviews finished targets; `esc` cancels.
 | `d` | dependency check |
 | `q` | quit |
 
+The marker before each target shows its state by shape (`●` has open ports, `?`
+something still to verify, `○` no open ports or did not resolve) and its worst
+open finding by colour: red for critical or high, amber for medium, blue for low,
+green for none.
+
 Long target names are truncated with `…` rather than wrapped; widen the list
 with `]` to see more. The header shows which filters are on and how many
 targets they leave.
@@ -325,12 +330,12 @@ The PHP, Node2Shell and NemesIIS checks read banners. They can say "this server
 may be affected" but not whether it is patched, so the TUI treats them as
 questions rather than alarms:
 
-| State | Shown as | How it gets there |
+| State | Badge | How it gets there |
 | --- | --- | --- |
-| to verify | amber `? Verify PHP 8.2.10` | the scan flagged it |
-| patched | green `✓ PHP 8.2.10 patched` | `v`, then `p` |
-| accepted | grey `– PHP 8.2.10 accepted` | `v`, then `a` (risk accepted or not applicable) |
-| vulnerable | red `✗ PHP 8.2.10 vulnerable` | `v`, then `x` |
+| to verify | amber `? VERIFY PHP 8.2.10` | the scan flagged it |
+| patched | green `✓ PHP 8.2.10 PATCHED` | `v`, then `p` |
+| accepted | grey `PHP 8.2.10 ACCEPTED` | `v`, then `a` (risk accepted or not applicable) |
+| vulnerable | red `✗ PHP 8.2.10 VULNERABLE` | `v`, then `x` |
 
 `v` opens a popup for the selected target that also says what to run on the
 server to settle each item; `u` clears a sign-off. A target with something
@@ -359,9 +364,10 @@ or folder.
 The first tab, **Summary**, is an at-a-glance view for the selected target. It
 exists only in the TUI and is not part of the JSON output. From top to bottom:
 
-- two status lines: the server's state (connected or not, certificate, WAF, PHP
-  banner version), then what needs attention (each finding to check on the
-  server, amber until signed off, and finding counts by severity)
+- a badge row: connected or not, certificate state, WAF, the PHP banner version,
+  and one badge per finding that needs checking on the server (amber until
+  signed off)
+- one bullet per severity, worst first: how many findings, and of which kinds
 - **Open ports** as chips; ports flagged by the exposure hints (RDP, SMB,
   databases and so on) are coloured amber or red
 - **TLS** per certificate: subject, issuer, a lifetime gauge with days left or
@@ -373,7 +379,7 @@ exists only in the TUI and is not part of the JSON output. From top to bottom:
 - **Findings**: the top prioritization hints for the target, scan issues, and
   how many NSE scripts errored
 
-"WAF possible" means `wafw00f` saw attack-like requests answered differently but
+"WAF POSSIBLE" means `wafw00f` saw attack-like requests answered differently but
 could not name a product. An ordinary web server can cause that, so confirm it.
 The JSON has `"detected": true` with the product `unknown`.
 

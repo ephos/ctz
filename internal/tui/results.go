@@ -63,6 +63,52 @@ func (m *Model) computeView() []int {
 	return view
 }
 
+// worstSeverities is the highest severity among each result's open findings,
+// or "" when it has none above info.
+func worstSeverities(out *model.Output) []string {
+	by := hintsByHost(out)
+	worst := make([]string, len(out.Results))
+	for i, r := range out.Results {
+		for _, h := range openHints(r, by[strings.ToLower(r.Target)]) {
+			if sevRankList[h.SeverityHint] > sevRankList[worst[i]] {
+				worst[i] = h.SeverityHint
+			}
+		}
+	}
+	return worst
+}
+
+// marker is the symbol before a target in the list. Its shape is the target's
+// state and its colour the worst open finding.
+func marker(r model.TargetResult, worst string) string {
+	col := lipgloss.TerminalColor(colGood)
+	if worst != "" {
+		col = sevColor(worst)
+	}
+	symbol := "●"
+	switch {
+	case verify.OpenCount(r) > 0: // something here still needs checking
+		symbol = "?"
+	case !r.Connected:
+		symbol = "○"
+		if worst == "" {
+			col = colMuted
+		}
+	}
+	return lipgloss.NewStyle().Foreground(col).Render(symbol)
+}
+
+// legend explains the list markers.
+func (m Model) legend() string {
+	dot := func(col lipgloss.TerminalColor, label string) string {
+		return lipgloss.NewStyle().Foreground(col).Render("●") + styleSubtle.Render(" "+label)
+	}
+	return xansi.Truncate(strings.Join([]string{
+		dot(colBad, "critical/high"), dot(colWarn, "medium"), dot(colInfo, "low"), dot(colGood, "none"),
+		styleSubtle.Render("? to verify (v)"), styleSubtle.Render("○ no open ports"),
+	}, "  "), max(20, m.width-1), "…")
+}
+
 // listed returns the current view, recomputing it when the results changed
 // since it was last stored.
 func (m *Model) listed() []int {
@@ -80,10 +126,11 @@ func (m *Model) rebuildView() {
 		keep = r.Target
 	}
 	m.view, m.viewOut, m.viewLen = m.computeView(), m.out, 0
-	m.cursor = 0
+	m.cursor, m.worst = 0, nil
 	if m.out == nil {
 		return
 	}
+	m.worst = worstSeverities(m.out)
 	m.viewLen = len(m.out.Results)
 	for i, idx := range m.view {
 		if m.out.Results[idx].Target == keep {
@@ -262,7 +309,7 @@ func (m Model) renderPicker() string {
 		if i == m.picker.cursor {
 			marker = styleSelected.Render("▌ ")
 		}
-		b.WriteString(marker + verifyLabel(r, it) + "  " + it.Detail + "\n")
+		b.WriteString(marker + verifyPill(r, it) + "  " + it.Detail + "\n")
 		if i == m.picker.cursor {
 			for _, l := range strings.Split(xansi.Wordwrap(it.HowTo, 84, ""), "\n") {
 				b.WriteString("    " + styleSubtle.Render(l) + "\n")
@@ -276,17 +323,18 @@ func (m Model) renderPicker() string {
 	return stylePane.BorderForeground(colAccent).Padding(1, 2).Width(depBoxWidth).Render(b.String())
 }
 
-// verifyLabel words one item in its current state.
-func verifyLabel(r model.TargetResult, it verify.Item) string {
+// verifyPill is the badge for one item in its current state.
+func verifyPill(r model.TargetResult, it verify.Item) string {
+	label := strings.ToUpper(it.Label)
 	switch verify.Status(r, it.Check) {
 	case verify.Patched:
-		return styleGood.Render("✓ " + it.Label + " patched")
+		return pill("✓ "+label+" PATCHED", colGood)
 	case verify.Accepted:
-		return styleSubtle.Render("– " + it.Label + " accepted")
+		return pill(label+" ACCEPTED", colMuted)
 	case verify.Vulnerable:
-		return styleBad.Bold(true).Render("✗ " + it.Label + " vulnerable")
+		return pill("✗ "+label+" VULNERABLE", colBad)
 	}
-	return styleWarn.Bold(true).Render("? Verify " + it.Label)
+	return pill("? VERIFY "+label, colWarn)
 }
 
 // verifyColor is the card border colour for a target's items: red only when
