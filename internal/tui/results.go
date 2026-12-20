@@ -11,7 +11,6 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	xansi "github.com/charmbracelet/x/ansi"
 
-	"ctz/internal/config"
 	"ctz/internal/model"
 	"ctz/internal/report"
 	"ctz/internal/sanitize"
@@ -23,13 +22,12 @@ import (
 var sevRankList = map[string]int{"critical": 4, "high": 3, "medium": 2, "low": 1}
 
 // targetRank scores a target for sorting and for the "flagged" filter: its
-// worst hint, with an open verification item counting as high.
-func targetRank(out *model.Output, r model.TargetResult) int {
+// worst open hint, with an open verification item counting as high. hs are the
+// target's open hints.
+func targetRank(r model.TargetResult, hs []model.Hint) int {
 	rank := 0
-	for _, h := range out.PrioritizationHint {
-		if h.Target == r.Target {
-			rank = max(rank, sevRankList[h.SeverityHint])
-		}
+	for _, h := range hs {
+		rank = max(rank, sevRankList[h.SeverityHint])
 	}
 	if verify.OpenCount(r) > 0 {
 		rank = max(rank, sevRankList["high"])
@@ -46,9 +44,12 @@ func (m *Model) computeView() []int {
 	}
 	query := strings.ToLower(strings.TrimSpace(m.search.Value()))
 	ranks := make([]int, len(m.out.Results))
+	by := hintsByHost(m.out)
 	for i, r := range m.out.Results {
-		ranks[i] = targetRank(m.out, r)
+		hs := openHints(r, by[strings.ToLower(r.Target)])
+		ranks[i] = targetRank(r, hs)
 		switch {
+		case !m.matchesHintFilter(hs):
 		case m.hideDown && !r.Connected:
 		case m.flagged && ranks[i] < sevRankList["high"]:
 		case query != "" && !matches(r, query):
@@ -126,6 +127,9 @@ func (m *Model) filterSummary() string {
 	var parts []string
 	if q := strings.TrimSpace(m.search.Value()); q != "" {
 		parts = append(parts, "search “"+q+"”")
+	}
+	if l := m.hintFilterLabel(); l != "" {
+		parts = append(parts, l)
 	}
 	if m.flagged {
 		parts = append(parts, "flagged only")
@@ -258,7 +262,7 @@ func (m Model) renderPicker() string {
 		if i == m.picker.cursor {
 			marker = styleSelected.Render("▌ ")
 		}
-		b.WriteString(marker + verifyPill(r, it) + "  " + it.Detail + "\n")
+		b.WriteString(marker + verifyLabel(r, it) + "  " + it.Detail + "\n")
 		if i == m.picker.cursor {
 			for _, l := range strings.Split(xansi.Wordwrap(it.HowTo, 84, ""), "\n") {
 				b.WriteString("    " + styleSubtle.Render(l) + "\n")
@@ -272,18 +276,17 @@ func (m Model) renderPicker() string {
 	return stylePane.BorderForeground(colAccent).Padding(1, 2).Width(depBoxWidth).Render(b.String())
 }
 
-// verifyPill is the badge for one item in its current state.
-func verifyPill(r model.TargetResult, it verify.Item) string {
-	label := strings.ToUpper(it.Label)
+// verifyLabel words one item in its current state.
+func verifyLabel(r model.TargetResult, it verify.Item) string {
 	switch verify.Status(r, it.Check) {
 	case verify.Patched:
-		return pill("✓ "+label+" PATCHED", colGood)
+		return styleGood.Render("✓ " + it.Label + " patched")
 	case verify.Accepted:
-		return pill(label+" ACCEPTED", colMuted)
+		return styleSubtle.Render("– " + it.Label + " accepted")
 	case verify.Vulnerable:
-		return pill("✗ "+label+" VULNERABLE", colBad)
+		return styleBad.Bold(true).Render("✗ " + it.Label + " vulnerable")
 	}
-	return pill("? VERIFY "+label, colWarn)
+	return styleWarn.Bold(true).Render("? Verify " + it.Label)
 }
 
 // verifyColor is the card border colour for a target's items: red only when
@@ -428,7 +431,7 @@ func (m *Model) showOutput(raw *model.Output) {
 	m.store.ApplyAll(m.raw)
 	m.live, m.browse = false, false
 	m.phase, m.cursor, m.tab = phaseResults, 0, 0
-	m.view = nil
+	m.view, m.hintFilter = nil, nil
 	m.rebuildView()
 	m.resizeDetail()
 	m.refreshDetail()
@@ -442,11 +445,7 @@ func (m *Model) openSaved(path string) error {
 	}
 	m.showOutput(out)
 	m.cfg.OutDir = filepath.Dir(path)
-	m.status = styleSubtle.Render("opened " + path)
+	m.openPath, m.unsaved = path, false
+	m.status = styleSubtle.Render("opened " + sanitize.Text(path))
 	return nil
-}
-
-// savedPath is where the form's current settings would save results.
-func savedPath(cfg config.Config) string {
-	return filepath.Join(cfg.OutDir, config.JSONFilename)
 }

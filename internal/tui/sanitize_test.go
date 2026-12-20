@@ -3,7 +3,6 @@ package tui
 import (
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -36,7 +35,7 @@ func TestRemoteTextIsSanitizedForDisplayOnly(t *testing.T) {
 	if *got.out.Results[0].HTTP.Endpoints[0].Title != "Login [2J]0;pwn" {
 		t.Errorf("displayed title = %q", *got.out.Results[0].HTTP.Endpoints[0].Title)
 	}
-	b, err := os.ReadFile(filepath.Join(m.cfg.OutDir, "connectivity-results.json"))
+	b, err := os.ReadFile(got.openPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +52,7 @@ func TestRemoteTextIsSanitizedForDisplayOnly(t *testing.T) {
 	if saved.Results[0].HTTP.Endpoints[0].Title != evil {
 		t.Errorf("saved title = %q, want the raw value", saved.Results[0].HTTP.Endpoints[0].Title)
 	}
-	if st, _ := os.Stat(filepath.Join(m.cfg.OutDir, "connectivity-results.json")); st.Mode().Perm() != 0o600 {
+	if st, _ := os.Stat(got.openPath); st.Mode().Perm() != 0o600 {
 		t.Errorf("results file mode = %v, want 0600", st.Mode().Perm())
 	}
 

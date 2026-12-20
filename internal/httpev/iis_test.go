@@ -24,6 +24,8 @@ func TestAssessNemesIIS(t *testing.T) {
 		{"framework version", "X-AspNet-Version", "4.0.30319", "", "", IISAspNet, false},
 		{"mvc", "X-AspNetMvc-Version", "5.2", "", "", IISAspNet, false},
 		{"session cookie", "Set-Cookie", "ASP.NET_SessionId=topsecret; path=/; HttpOnly", "", "", IISAspNet, false},
+		{"forms auth cookie", "Set-Cookie", ".ASPXAUTH=topsecret; secure", "", "", IISAspNet, false},
+		{"anonymous cookie", "Set-Cookie", ".ASPXANONYMOUS=topsecret; path=/", "", "", IISAspNet, false},
 		{"web forms", "", "", `<input type="hidden" name="__VIEWSTATE" value="x">`, "", IISAspNet, false},
 		{"core cookie", "Set-Cookie", ".AspNetCore.Session=x; path=/", "", "", IISInconclusive, false},
 		{"kestrel", "Server", "Kestrel", "", "", IISInconclusive, false},
@@ -46,6 +48,26 @@ func TestAssessNemesIIS(t *testing.T) {
 	}
 	if got := AssessNemesIIS(false, nil, nil, "Microsoft IIS httpd 10.0"); !got.Checked || got.Assessment != IISDetected {
 		t.Errorf("nmap evidence must survive a failed request: %+v", got)
+	}
+}
+
+func TestSelectedHeadersRecordASPNetAndCookieNamesOnly(t *testing.T) {
+	h := http.Header{}
+	h.Set("X-AspNet-Version", "4.0.30319")
+	h.Set("X-AspNetMvc-Version", "5.2")
+	for _, c := range []string{"ASP.NET_SessionId=topsecret; path=/", ".ASPXAUTH=topsecret; secure", ".ASPXAUTH=topsecret", "topsecret; a=b"} {
+		h.Add("Set-Cookie", c)
+	}
+	got := SelectedHeaderValues(h)
+	for k, want := range map[string]string{
+		"x-aspnet-version": "4.0.30319", "x-aspnetmvc-version": "5.2", "set-cookie-names": ".ASPXAUTH, ASP.NET_SessionId",
+	} {
+		if v := got.Values[k]; v == nil || *v != want {
+			t.Errorf("%s = %v, want %q", k, v, want)
+		}
+	}
+	if v, ok := SelectedHeaderValues(http.Header{}).Values["set-cookie-names"]; !ok || v != nil {
+		t.Error("no cookies should be recorded as null")
 	}
 }
 

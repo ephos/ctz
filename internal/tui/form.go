@@ -215,7 +215,7 @@ func newFormFor(lookPath func(string) (string, error), getenv func(string) strin
 			c.RateDelay = f
 			return nil
 		}),
-		outputToggle(toggleField("Save JSON", "write connectivity-results.json", true, func(c *config.Config, on bool) { c.OutJSON = on })),
+		outputToggle(toggleField("Save JSON", "write connectivity-results-<date>.json", true, func(c *config.Config, on bool) { c.OutJSON = on })),
 		outputToggle(toggleField("Resume unfinished scan", "on: continue from the checkpoint a stopped scan left in the output directory · off: discard it", true, func(c *config.Config, on bool) { c.Resume, c.Restart = on, !on })),
 		outputToggle(toggleField("Connected targets only", "leave out targets that did not resolve or have no open ports", false, func(c *config.Config, on bool) { c.ConnectedOnly = on })),
 		textField("Output directory", "used when Save JSON is on", "current directory", "", func(c *config.Config, v string) error { c.OutDir = strings.TrimSpace(v); return nil }),

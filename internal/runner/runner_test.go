@@ -183,7 +183,7 @@ func TestSaveAndColorize(t *testing.T) {
 	}
 	dir := t.TempDir() + "/nested"
 	path, err := report.Save(out, dir)
-	if err != nil || !strings.HasSuffix(path, "connectivity-results.json") {
+	if err != nil || !strings.HasPrefix(filepath.Base(path), "connectivity-results-") {
 		t.Fatalf("path=%q err=%v", path, err)
 	}
 	data, _ := os.ReadFile(path)

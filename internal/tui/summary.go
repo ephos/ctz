@@ -10,6 +10,7 @@ import (
 	"ctz/internal/model"
 	"ctz/internal/scan"
 	"ctz/internal/verify"
+	"ctz/internal/waf"
 )
 
 // certLifetimeDays is the span the certificate gauge fills over; 90 days is a
@@ -30,10 +31,10 @@ func sevColor(sev string) lipgloss.TerminalColor {
 	return colMuted
 }
 
-// renderSummary is the at-a-glance first tab: status badges, then cards for
+// renderSummary is the at-a-glance first tab: status lines, then cards for
 // open ports, TLS, web and technology, and findings. It repeats data found on
 // the other tabs and is TUI-only; nothing here is written to the JSON output.
-func renderSummary(out *model.Output, r model.TargetResult, width int) string {
+func renderSummary(out *model.Output, r model.TargetResult, width int, filter map[hintKey]bool) string {
 	if width <= 0 {
 		width = 80
 	}
@@ -54,9 +55,9 @@ func renderSummary(out *model.Output, r model.TargetResult, width int) string {
 	}
 	b.WriteString("\n")
 
-	hints := targetHints(out, r.Target)
-	b.WriteString(strings.Join(wrapTokens(badges(r, hints), " ", w), "\n") + "\n\n")
-	for _, c := range []string{portsCard(r, hints, w), tlsCard(r, w), webCard(r, w), findingsCard(r, hints, w)} {
+	hints := openHints(r, targetHints(out, r.Target))
+	b.WriteString(strings.Join(statusLines(r, hints, w), "\n") + "\n\n")
+	for _, c := range []string{portsCard(r, hints, w), tlsCard(r, w), webCard(r, w), findingsCard(r, hints, w, filter)} {
 		if c != "" {
 			b.WriteString(c + "\n")
 		}
@@ -71,7 +72,7 @@ func targetHints(out *model.Output, target string) []model.Hint {
 	}
 	var hs []model.Hint
 	for _, h := range out.PrioritizationHint {
-		if h.Target == target {
+		if hintHost(h.Target) == strings.ToLower(target) {
 			hs = append(hs, h)
 		}
 	}
@@ -79,41 +80,43 @@ func targetHints(out *model.Output, target string) []model.Hint {
 	return hs
 }
 
-// badges is the headline row: connectivity, certificate state, WAF, PHP,
-// Node.js and finding counts.
-func badges(r model.TargetResult, hints []model.Hint) []string {
-	var out []string
+// statusLines is the headline: first the state of the server (connectivity,
+// certificate, WAF, PHP), then what needs attention (items to verify and
+// finding counts). Only the second line and real problems are bold.
+func statusLines(r model.TargetResult, hints []model.Hint, width int) []string {
+	var state, action []string
 	if r.Connected {
-		out = append(out, pill("● CONNECTED", colGood))
+		state = append(state, styleGood.Render("● Connected"))
 	} else {
-		out = append(out, pill("○ NO OPEN PORTS", colWarn))
+		state = append(state, styleWarn.Render("○ No open ports"))
 	}
 	switch worst := worstCert(r); {
 	case len(r.TLSCertificates) == 0:
-		out = append(out, pill("NO TLS", colMuted))
+		state = append(state, styleSubtle.Render("No TLS"))
 	case worst == certBad:
-		out = append(out, pill("✗ CERT EXPIRED", colBad))
+		state = append(state, styleBad.Bold(true).Render("✗ Cert expired"))
 	case worst == certWarn:
-		out = append(out, pill("! CERT ATTENTION", colWarn))
+		state = append(state, styleWarn.Render("! Cert needs attention"))
 	default:
-		out = append(out, pill("✓ CERT VALID", colGood))
+		state = append(state, styleGood.Render("✓ Cert valid"))
 	}
 	switch {
+	case r.WAF.Detected && len(waf.Named(r)) == 0:
+		state = append(state, styleSubtle.Render("WAF possible"))
 	case r.WAF.Detected:
-		out = append(out, pill("WAF "+strings.Join(r.WAF.Products, ", "), colInfo))
+		state = append(state, styleSubtle.Render("WAF ")+strings.Join(waf.Named(r), ", "))
 	case r.WAF.Checked:
-		out = append(out, pill("NO WAF", colMuted))
+		state = append(state, styleSubtle.Render("No WAF"))
 	}
 	// Banner-based results are questions for the operator, not confirmed
 	// problems: amber until signed off, red only when confirmed vulnerable.
-	items := verify.Items(r)
 	hasPHP := false
-	for _, it := range items {
+	for _, it := range verify.Items(r) {
 		hasPHP = hasPHP || it.Check == verify.PHP
-		out = append(out, verifyPill(r, it))
+		action = append(action, verifyLabel(r, it))
 	}
 	if st := phpInfo(r); !hasPHP && st.version != "" {
-		out = append(out, pill("PHP "+st.version, colAccent))
+		state = append(state, styleSubtle.Render("PHP ")+st.version)
 	}
 	counts := map[string]int{}
 	for _, h := range hints {
@@ -121,10 +124,10 @@ func badges(r model.TargetResult, hints []model.Hint) []string {
 	}
 	for _, sev := range []string{"critical", "high", "medium", "low"} {
 		if n := counts[sev]; n > 0 {
-			out = append(out, pill(fmt.Sprintf("%d %s", n, strings.ToUpper(sev)), sevColor(sev)))
+			action = append(action, lipgloss.NewStyle().Bold(true).Foreground(sevColor(sev)).Render(fmt.Sprintf("%d %s", n, sev)))
 		}
 	}
-	return out
+	return append(wrapTokens(state, "   ", width), wrapTokens(action, "   ", width)...)
 }
 
 func portsCard(r model.TargetResult, hints []model.Hint, w int) string {
@@ -234,7 +237,7 @@ func tlsCard(r model.TargetResult, w int) string {
 		}
 		head := lipgloss.NewStyle().Bold(true).Render(certName(c.Subject)) + styleSubtle.Render("  port "+strings.Join(ports, ", "))
 		if c.Subject == c.Issuer {
-			head += " " + pill("SELF-SIGNED", colWarn)
+			head += " " + styleWarn.Render("self-signed")
 		}
 		body = append(body, head, styleSubtle.Render("issuer  ")+certName(c.Issuer), certExpiryLine(c))
 		if certCovers(c, r.Target) {
@@ -328,6 +331,14 @@ func techItems(r model.TargetResult) (servers, powered []string) {
 	return servers, powered
 }
 
+// wafText words a positive WAF result for the detail views.
+func wafText(r model.TargetResult) string {
+	if named := waf.Named(r); len(named) > 0 {
+		return styleGood.Render("detected: ") + strings.Join(named, ", ")
+	}
+	return "possible, not identified" + styleSubtle.Render(" (attack-like requests were answered differently)")
+}
+
 func webCard(r model.TargetResult, w int) string {
 	var body []string
 	servers, powered := techItems(r)
@@ -370,14 +381,14 @@ func webCard(r model.TargetResult, w int) string {
 		body = append(body, "✓ "+l)
 	}
 
-	waf := styleSubtle.Render("not checked")
+	wafState := styleSubtle.Render("not checked")
 	switch {
 	case r.WAF.Detected:
-		waf = styleGood.Render("detected: ") + strings.Join(r.WAF.Products, ", ")
+		wafState = wafText(r)
 	case r.WAF.Checked:
-		waf = styleSubtle.Render("none detected")
+		wafState = styleSubtle.Render("none detected")
 	}
-	body = append(body, styleSubtle.Render("waf         ")+waf)
+	body = append(body, styleSubtle.Render("waf         ")+wafState)
 
 	if r.HTTP.Checked {
 		body = append(body, "")
@@ -424,8 +435,19 @@ func endpointLines(e model.HTTPEndpoint) []string {
 	return lines
 }
 
-func findingsCard(r model.TargetResult, hints []model.Hint, w int) string {
+func findingsCard(r model.TargetResult, hints []model.Hint, w int, filter map[hintKey]bool) string {
 	var body []string
+	title := "Findings"
+	if len(filter) > 0 {
+		var kept []model.Hint
+		for _, h := range hints {
+			if filter[keyOf(h)] {
+				kept = append(kept, h)
+			}
+		}
+		title = fmt.Sprintf("Findings (%d of %d, filtered)", len(kept), len(hints))
+		hints = kept
+	}
 	border := lipgloss.TerminalColor(colGood)
 	const shown = 5
 	for i, h := range hints {
@@ -462,7 +484,7 @@ func findingsCard(r model.TargetResult, hints []model.Hint, w int) string {
 	if len(body) == 0 {
 		body = []string{styleGood.Render("✓ ") + styleSubtle.Render("nothing flagged by the checks that ran")}
 	}
-	return card("Findings", body, w, border)
+	return card(title, body, w, border)
 }
 
 // worse keeps a red border over an amber one.

@@ -7,16 +7,7 @@ import (
 	xansi "github.com/charmbracelet/x/ansi"
 )
 
-// colOnPill is the text colour on a filled pill: white on the light theme's
-// darker fills, near-black on the dark theme's lighter ones.
-var colOnPill = lipgloss.AdaptiveColor{Light: "#FFFFFF", Dark: "#0D1117"}
-
-// pill renders label as a filled badge.
-func pill(label string, bg lipgloss.TerminalColor) string {
-	return lipgloss.NewStyle().Bold(true).Foreground(colOnPill).Background(bg).Padding(0, 1).Render(label)
-}
-
-// chip is a quieter badge: coloured text on a bordered-by-colour background-less
+// chip is a small badge: coloured text on a bordered-by-colour background-less
 // tag, used for lists of ports and technologies.
 func chip(label string, col lipgloss.TerminalColor) string {
 	return lipgloss.NewStyle().Foreground(col).Bold(true).Render("‹" + label + "›")

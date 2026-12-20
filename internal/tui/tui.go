@@ -107,7 +107,12 @@ type Model struct {
 	hideDown   bool // hide targets that did not resolve or have no open ports
 	bySeverity bool // order by worst finding instead of by name
 	store      *verify.Store
-	picker     *picker // sign-off popup, when open
+	picker     *picker          // sign-off popup, when open
+	hintFilter map[hintKey]bool // list only targets with these kinds of finding; empty for all
+	priorities *priorities      // findings summary and filter popup, when open
+	browser    *browser         // saved scans popup, when open
+	openPath   string           // the file the results on screen were opened from or saved to; "" for none
+	unsaved    bool             // the finished scan on screen was never written out
 	detail     viewport.Model
 	status     string
 
@@ -270,6 +275,7 @@ func (m Model) startScan(cfg config.Config) (Model, tea.Cmd) {
 	barReset := tea.Batch(m.bar.SetPercent(0), m.overall.SetPercent(0))
 	m.out, m.raw, m.browse, m.live = nil, nil, false, false
 	m.view, m.cursor, m.picker, m.searching = nil, 0, nil, false
+	m.hintFilter, m.priorities, m.browser, m.openPath, m.unsaved = nil, nil, nil, "", false
 	m.events = make(chan tea.Msg, 256)
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
@@ -297,6 +303,9 @@ func waitForEvent(ch chan tea.Msg) tea.Cmd {
 // Update implements tea.Model.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case filesMsg:
+		m.filesListed(msg)
+		return m, nil
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.form.height = msg.Height
@@ -321,6 +330,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.picker != nil {
 			return m.updatePicker(msg)
+		}
+		if m.browser != nil {
+			return m.updateBrowser(msg)
+		}
+		if m.priorities != nil {
+			return m.updatePriorities(msg)
 		}
 		if m.searching {
 			return m.updateSearch(msg)
@@ -354,12 +369,8 @@ func (m Model) updateForm(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.refreshDetail()
 				return m, nil
 			}
-			// No results from this session: open the saved file instead.
-			path := savedPath(m.form.lenientConfig())
-			if err := m.openSaved(path); err != nil {
-				m.form.err = "cannot open saved results: " + err.Error()
-			}
-			return m, nil
+			// Nothing on screen yet this session: choose a saved scan.
+			return m, m.openBrowser(m.scanDirs()...)
 		}
 	}
 	run, cmd := m.form.update(msg)
@@ -516,6 +527,7 @@ func (m Model) updateRunning(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.took = m.now().Sub(m.started)
 		m.status = ""
 		saved := true
+		m.unsaved = true
 		if m.cfg.OutJSON {
 			saved = m.save()
 		}
@@ -536,12 +548,21 @@ func (m *Model) save() bool {
 	if out == nil {
 		out = m.out
 	}
-	path, err := report.Save(out, m.cfg.OutDir)
+	// Results that already have a file go back to it: an opened scan never
+	// replaces another, and saving again after a sign-off makes no second copy.
+	path := m.openPath
+	var err error
+	if path != "" {
+		err = report.SaveAs(out, path)
+	} else {
+		path, err = report.Save(out, m.cfg.OutDir)
+	}
 	if err != nil {
 		m.status = styleBad.Render("save failed: " + err.Error())
 		return false
 	}
-	m.status = styleGood.Render("JSON saved to " + path)
+	m.openPath, m.unsaved = path, false
+	m.status = styleGood.Render("JSON saved to " + sanitize.Text(path))
 	return true
 }
 
@@ -558,6 +579,8 @@ func (m Model) updateResults(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case "n":
 		m.phase = phaseForm
 		return m, nil
+	case "ctrl+o":
+		return m, m.openBrowser(m.scanDirs()...)
 	case "s":
 		if m.live {
 			m.status = styleWarn.Render("scan did not finish; nothing to save")
@@ -593,6 +616,8 @@ func (m *Model) navigate(msg tea.Msg) tea.Cmd {
 	case "o":
 		m.bySeverity = !m.bySeverity
 		m.afterFilterChange()
+	case "p":
+		m.priorities = &priorities{}
 	case "v":
 		m.openPicker()
 	case "e":
@@ -705,12 +730,12 @@ func (m *Model) refreshDetail() {
 		if m.tab == len(tabNames)-1 { // the worklist covers every target
 			m.detail.SetContent(renderWorklist(m.out, "", m.detail.Width))
 		} else {
-			m.detail.SetContent(styleSubtle.Render("No targets match. Press / to change the search, or f and c to clear the filters."))
+			m.detail.SetContent(styleSubtle.Render("No targets match. Press / to change the search, or p, f and c to change the filters."))
 		}
 		m.detail.GotoTop()
 		return
 	}
-	m.detail.SetContent(renderDetail(m.out, r, m.tab, m.detail.Width))
+	m.detail.SetContent(renderDetail(m.out, r, m.tab, m.detail.Width, m.hintFilter))
 	m.detail.GotoTop()
 }
 
@@ -721,6 +746,12 @@ func (m Model) View() string {
 	}
 	if m.picker != nil {
 		return placeCentered(m.width, m.height, m.renderPicker())
+	}
+	if m.browser != nil {
+		return placeCentered(m.width, m.height, m.renderBrowser())
+	}
+	if m.priorities != nil {
+		return placeCentered(m.width, m.height, m.renderPriorities())
 	}
 	title := styleTitle.Render("ctz") + " " + styleSubtle.Render("connectivity test zone")
 	switch m.phase {
@@ -741,7 +772,7 @@ func (m Model) viewRunning(title string) string {
 	if m.browse && m.out != nil && len(m.out.Results) > 0 {
 		hdr := fmt.Sprintf("%s  %s", title, styleSubtle.Render(fmt.Sprintf("scan running · %d/%d targets finished", len(m.out.Results), m.total)))
 		return hdr + "\n\n" + m.resultsBody() + "\n" +
-			m.searchLine() + m.helpLine("tab/esc back to live scan · ↑/↓ target · ←/→ tab · pgup/pgdn scroll · / search · f flagged · c connected · o sort · v sign off")
+			m.searchLine() + m.helpLine("tab/esc back to live scan · ↑/↓ target · ←/→ tab · pgup/pgdn scroll · p priorities · / search · f flagged · c connected · o sort · v sign off")
 	}
 	var b strings.Builder
 	b.WriteString(title + "\n\n")
@@ -976,8 +1007,8 @@ func (m Model) viewResults(title string) string {
 		hdrInfo += " · " + f
 	}
 	hdr := xansi.Truncate(fmt.Sprintf("%s  %s", title, styleSubtle.Render(hdrInfo)), max(20, m.width-1), "…")
-	foot := m.searchLine() + m.helpLine("↑/↓ target · ←/→ tab · pgup/pgdn scroll or page · / search · f flagged · c connected · o sort · v sign off · e export") + "\n" +
-		m.helpLine("[/] resize list · s save JSON · n new scan · d deps · q quit")
+	foot := m.searchLine() + m.helpLine("↑/↓ target · ←/→ tab · pgup/pgdn scroll · p priorities · / search · f flagged · c connected · o sort · v sign off · e export") + "\n" +
+		m.helpLine("ctrl+o open saved scan · [/] resize list · s save JSON · n new scan · d deps · q quit")
 	if m.status != "" {
 		foot = xansi.Truncate(m.status, max(20, m.width-1), "…") + "\n" + foot
 	}
@@ -1045,7 +1076,7 @@ func (m Model) reviewHint() string {
 	if m.out != nil {
 		return " · ctrl+o last results"
 	}
-	return " · ctrl+o open saved results"
+	return " · ctrl+o open a saved scan"
 }
 
 // searchLine is the search box, shown above the key help while it is open.
