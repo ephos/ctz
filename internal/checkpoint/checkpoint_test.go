@@ -189,3 +189,33 @@ func TestOneScanPerCheckpoint(t *testing.T) {
 	}
 	r.Close()
 }
+
+func TestInspectAndDiscard(t *testing.T) {
+	dir := t.TempDir()
+	if _, ok, err := Inspect(dir); ok || err != nil {
+		t.Errorf("no checkpoint: ok=%v err=%v", ok, err)
+	}
+	if err := Discard(dir); err != nil {
+		t.Errorf("nothing to discard is not an error: %v", err)
+	}
+	c, err := Open(dir, opts, Fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SaveTarget(target("a.example.com"))
+	var busy *BusyError
+	if err := Discard(dir); !errors.As(err, &busy) {
+		t.Errorf("a running scan's checkpoint must not be discarded: %v", err)
+	}
+	c.Close()
+	info, ok, err := Inspect(dir)
+	if err != nil || !ok || info.Done != 1 || info.Started.IsZero() || len(info.Zones) != 1 || info.Zones[0] != "example.com" {
+		t.Errorf("info=%+v ok=%v err=%v", info, ok, err)
+	}
+	if err := Discard(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(Path(dir)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("checkpoint still there: %v", err)
+	}
+}

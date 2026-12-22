@@ -308,22 +308,78 @@ func (c *File) SaveConfig(raw []byte) error {
 // that has none), and options is the set the checkpoint was opened with. ok is
 // false when there is no usable checkpoint in dir.
 func SavedConfig(dir string) (raw []byte, options map[string]string, ok bool, err error) {
-	c := &File{path: Path(dir), zones: map[string][]string{}, targets: map[string]Target{}}
-	st, err := os.Lstat(c.path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil, false, nil
-	}
-	if err != nil {
-		return nil, nil, false, err
-	}
-	if !st.Mode().IsRegular() {
-		return nil, nil, false, fmt.Errorf("checkpoint %s is not a regular file", c.path)
-	}
-	h, _, err := c.load()
+	c, h, err := read(dir)
 	if err != nil || h == nil {
 		return nil, nil, false, err
 	}
 	return c.config, h.Options, true, nil
+}
+
+// Info describes an unfinished scan's checkpoint.
+type Info struct {
+	Path    string
+	Started time.Time // zero when not recorded
+	Zones   []string
+	Done    int // targets finished in it
+}
+
+// Inspect describes the checkpoint in dir without changing it. ok is false
+// when there is no usable checkpoint in dir.
+func Inspect(dir string) (info Info, ok bool, err error) {
+	c, h, err := read(dir)
+	if err != nil || h == nil {
+		return Info{}, false, err
+	}
+	info = Info{Path: c.path, Done: len(c.targets)}
+	info.Started, _ = time.Parse(timeFmt, h.Started)
+	if z := h.Options["zones"]; z != "" {
+		info.Zones = strings.Split(z, ",")
+	}
+	return info, true, nil
+}
+
+// Discard deletes the checkpoint in dir, if there is one. It refuses with a
+// BusyError while a running scan holds it.
+func Discard(dir string) error {
+	path := Path(dir)
+	st, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("checkpoint %s is not a regular file", path)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	c := &File{f: f, path: path}
+	if err := lock(f); err != nil {
+		c.Close()
+		return &BusyError{Path: path}
+	}
+	return c.Remove()
+}
+
+// read loads the checkpoint in dir without opening it for a scan. The header
+// is nil when there is no usable checkpoint.
+func read(dir string) (*File, *header, error) {
+	c := &File{path: Path(dir), zones: map[string][]string{}, targets: map[string]Target{}}
+	st, err := os.Lstat(c.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return c, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("checkpoint %s is not a regular file", c.path)
+	}
+	h, _, err := c.load()
+	return c, h, err
 }
 
 // SaveZone records the targets a zone's enumeration found.

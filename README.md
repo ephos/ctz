@@ -88,11 +88,15 @@ ctz -df domains.txt -sv -he -oj --concurrency 4 --resume   # continues
 no form to fill in (add `--outdir` if the scan used it, and `--domains-file`
 for a checkpoint written by an earlier ctz).
 
-In the TUI form, **Resume unfinished scan** (on by default) does the same: when a
-checkpoint exists, the scan continues with the options it was started with,
-not the form's (output directory, ipinfo key, concurrency and rate delay still
-come from the form), and the log says so. Turn the toggle off to discard a
-checkpoint and scan with the form's options.
+When you run a scan from the TUI form and its output directory holds a
+checkpoint, a window shows the unfinished scan and asks what to do:
+
+- **Resume it** continues with the options it was started with, not the form's
+  (output directory, ipinfo key, concurrency and rate delay still come from the
+  form), and the log says so.
+- **Discard it and start a new scan** deletes the checkpoint and scans with the
+  form's options.
+- `esc` goes back to the form and leaves the checkpoint as it is.
 
 Differences from the script:
 
@@ -257,7 +261,6 @@ Defaults:
 | Connected targets only | off |
 | Concurrency | 4 |
 | Enumerate all zones first | off |
-| Resume unfinished scan | on |
 | WAF detection | on if `wafw00f` is installed |
 | Registration (RDAP/whois) | on if `whois` is installed |
 | DNS wordlist | `default` (embedded list, enables `dnsx` brute-force) if `dnsx` is installed, else empty |
