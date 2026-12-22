@@ -72,6 +72,7 @@ type Event struct {
 	// finish a target. ZoneReady is sent once per zone when its enumeration
 	// ends, with the number of targets it added (ZoneTargets, which leaves out
 	// targets an earlier zone already found) and the number of zones (Zones).
+	// It is sent again with a higher ZoneTargets when certificates add to it.
 	// Zones is also sent on its own at the start of the run.
 	Zone        string
 	ZoneReady   bool
@@ -93,8 +94,12 @@ func (r *Runner) done(tr model.TargetResult, hc *hints.Collector) {
 	r.emit(Event{Target: tr.Target, Done: &tr, Hints: hc.Sorted()})
 }
 
+// maxSANTargets caps how many targets certificates may add to one scan. A server
+// that makes up a new certificate for every name would otherwise never end it.
+const maxSANTargets = 500
+
 // Stages lists the per-target steps in the order they run.
-var Stages = []string{"Resolve DNS", "Port scan", "TLS certificates", "WAF detection", "HTTP evidence", "IP info"}
+var Stages = []string{"Resolve DNS", "Port scan", "VPN ports", "TLS certificates", "WAF detection", "HTTP evidence", "IP info"}
 
 func (r *Runner) stage(target, stage string, partial model.TargetResult) {
 	r.emit(Event{Target: target, Stage: stage, Partial: &partial})
@@ -165,7 +170,7 @@ func (r *Runner) openCheckpoint(domains []string) (*checkpoint.File, error) {
 // Settings for the steps that run after the targets (nuclei, ZAP, whois), and
 // for pacing, are left out: they may differ between the two runs.
 func checkpointOptions(cfg *config.Config, domains []string) map[string]string {
-	return map[string]string{
+	opts := map[string]string{
 		"zones":           strings.Join(domains, ","),
 		"ports":           cfg.Ports,
 		"wordlist":        cfg.Wordlist,
@@ -185,6 +190,13 @@ func checkpointOptions(cfg *config.Config, domains []string) map[string]string {
 		"nemesiis":        fmt.Sprint(cfg.NemesIIS),
 		"connected_only":  fmt.Sprint(cfg.ConnectedOnly),
 	}
+	if cfg.SkipSANs { // likewise
+		opts["skip_sans"] = "true"
+	}
+	if cfg.VPN { // recorded only when on, so checkpoints made before it existed still match
+		opts["vpn"] = "true"
+	}
+	return opts
 }
 
 // SavedConfig returns the options of the unfinished scan whose checkpoint is in
@@ -214,6 +226,7 @@ func SavedConfig(dir string) (cfg config.Config, complete, ok bool, err error) {
 	cfg.WAF, cfg.IPInfo, cfg.ServiceVersion = on("waf"), on("ipinfo"), on("service_version")
 	cfg.NSE, cfg.NSEScripts = on("nse"), opts["nse_scripts"]
 	cfg.HTTPEvidence, cfg.Node2Shell, cfg.NemesIIS = on("http_evidence"), on("node2shell"), on("nemesiis")
+	cfg.VPN, cfg.SkipSANs = on("vpn"), on("skip_sans")
 	if n, err := strconv.Atoi(opts["http_timeout"]); err == nil {
 		cfg.HTTPTimeout = n
 	}
@@ -312,67 +325,52 @@ func (r *Runner) Run(ctx context.Context) (*model.Output, error) {
 	defer stopScans()
 	queue := newTargetQueue()
 	defer context.AfterFunc(sctx, queue.abort)()
-	scanner := &targetScan{r: r, ctx: sctx, hc: hc, client: client, work: work, ipc: ipc}
+	scanner := &targetScan{r: r, ctx: sctx, hc: hc, client: client, work: work, ipc: ipc, domains: domains}
 	var (
 		mu       sync.Mutex
 		outcomes []outcome
 		wg       sync.WaitGroup
+		sanWarn  sync.Once
 	)
-	for w := 0; w < max(1, cfg.Concurrency); w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				j, ok := queue.pop()
-				if !ok {
-					return
-				}
-				o := scanner.scan(j)
-				// A scan cut short by cancellation is incomplete: leave it
-				// out, so a resumed run scans that target again.
-				if sctx.Err() == nil {
-					r.checkpointed(cp.SaveTarget(checkpoint.Target{
-						Target: j.target, Zone: j.zone, Keep: o.keep, Result: o.tr, URLs: o.urls, Hints: o.hints,
-					}))
-				}
-				mu.Lock()
-				outcomes = append(outcomes, o)
-				mu.Unlock()
-			}
-		}()
-	}
 	// fail stops the scans already running and reports an enumeration error.
 	fail := func(err error) (*model.Output, error) {
 		stopScans()
 		wg.Wait()
 		return nil, err
 	}
-	// release queues a zone's targets, leaving out those an earlier zone
-	// already found. Targets stay in zone order, sorted within each zone.
-	seen := map[string]bool{}
-	var held []job // with EnumerateFirst: everything, queued after the last zone
-	release := func(zone string, found []string, more bool) {
-		var fresh []job
-		for _, t := range found {
-			if !seen[t] {
-				seen[t] = true
-				fresh = append(fresh, job{target: t, zone: zone})
+	// What follows is shared by the enumeration loop and the workers, which add
+	// the names they find on certificates. tmu guards it.
+	var (
+		tmu         sync.Mutex
+		seen        = map[string]bool{}
+		held        []job                // with EnumerateFirst: everything, queued after the last zone
+		enumerating = true               // later zones may still add targets
+		zoneSize    = map[string]int{}   // targets of each zone released so far
+		pending     = map[string][]job{} // names on certificates in zones not enumerated yet
+		sanTargets  int
+	)
+	// claim returns the jobs whose target is new, and marks them seen.
+	claim := func(jobs []job) (fresh []job) {
+		for _, j := range jobs {
+			if !seen[j.target] {
+				seen[j.target] = true
+				fresh = append(fresh, j)
 			}
 		}
-		r.emit(Event{ZoneReady: true, Zone: zone, ZoneTargets: len(fresh), Zones: len(domains)})
-		if cfg.EnumerateFirst && more {
-			held = append(held, fresh...)
-			return
-		}
-		fresh = append(held, fresh...)
-		held = nil
-		if len(fresh) > 0 && scanner.known.Load() == 0 {
-			r.info("Testing connectivity...")
-		}
+		return fresh
+	}
+	capped := func() {
+		sanWarn.Do(func() {
+			r.warn("Certificates revealed more than %d new hostnames; the rest are listed on their certificates but not scanned.", maxSANTargets)
+		})
+	}
+	var discover func(j job, certs []model.TLSCertificate)
+	// admit counts new targets and queues them, except those the checkpoint
+	// already holds: their recorded outcome is used as if they had just
+	// finished. tmu is held.
+	admit := func(fresh []job) {
 		known := int(scanner.known.Add(int32(len(fresh))))
-		r.emit(Event{Queued: known, Enumerating: more})
-		// Targets the checkpoint already holds are not scanned again: their
-		// recorded outcome is used as if they had just finished.
+		r.emit(Event{Queued: known, Enumerating: enumerating})
 		todo, restored := make([]job, 0, len(fresh)), 0
 		for _, j := range fresh {
 			t, ok := cp.Target(j.target)
@@ -380,12 +378,16 @@ func (r *Runner) Run(ctx context.Context) (*model.Output, error) {
 				todo = append(todo, j)
 				continue
 			}
+			if t.Result.DiscoveredFrom == "" { // from before this was recorded
+				t.Result.DiscoveredFrom, t.Result.DiscoveredVia = j.from, j.via
+			}
 			restored++
 			scanner.started.Add(1)
 			mu.Lock()
 			outcomes = append(outcomes, outcome{tr: t.Result, urls: t.URLs, keep: t.Keep, hints: t.Hints})
 			mu.Unlock()
 			hc.Merge(t.Hints)
+			discover(j, t.Result.TLSCertificates)
 			if t.Keep {
 				r.done(t.Result, hc)
 			}
@@ -396,6 +398,114 @@ func (r *Runner) Run(ctx context.Context) (*model.Output, error) {
 			r.info("Restored %d finished target(s) from the checkpoint.", restored)
 		}
 		queue.push(todo)
+	}
+	// discover queues the new hostnames on a target's certificates. Only names
+	// inside the supplied zones are scanned: a certificate can list anyone's
+	// domains. A name in a zone still to be enumerated waits for that zone, so
+	// scan traffic cannot disturb its enumeration. tmu is held.
+	discover = func(j job, certs []model.TLSCertificate) {
+		if cfg.SkipSANs {
+			return
+		}
+		var fresh []job
+		for _, c := range certs {
+			for _, name := range c.SubjectAlternativeNames {
+				name = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ".")
+				zone := zoneOf(name, domains)
+				if zone == "" || seen[name] || !enum.ValidHostname(name) { // a wildcard is not a hostname
+					continue
+				}
+				found := []job{{target: name, zone: zone, from: j.target, via: model.ViaSAN}}
+				if _, released := zoneSize[zone]; !released {
+					pending[zone] = append(pending[zone], found...)
+					continue
+				}
+				if sanTargets >= maxSANTargets {
+					capped()
+					continue
+				}
+				sanTargets++
+				zoneSize[zone]++
+				fresh = append(fresh, claim(found)...)
+			}
+		}
+		if len(fresh) == 0 {
+			return
+		}
+		r.info("Certificates on %s revealed %d new target(s).", j.target, len(fresh))
+		grown := map[string]bool{}
+		for _, f := range fresh {
+			if !grown[f.zone] {
+				grown[f.zone] = true
+				r.emit(Event{ZoneReady: true, Zone: f.zone, ZoneTargets: zoneSize[f.zone], Zones: len(domains)})
+			}
+		}
+		admit(fresh)
+	}
+	scanner.discover = func(j job, certs []model.TLSCertificate) {
+		tmu.Lock()
+		defer tmu.Unlock()
+		discover(j, certs)
+	}
+	// release queues a zone's targets, leaving out those an earlier zone
+	// already found. Targets stay in zone order, sorted within each zone.
+	release := func(zone string, found []string, more bool) {
+		tmu.Lock()
+		defer tmu.Unlock()
+		jobs := make([]job, 0, len(found))
+		for _, t := range found {
+			j := job{target: t, zone: zone}
+			if t != zone {
+				j.from, j.via = zone, model.ViaEnumeration
+			}
+			jobs = append(jobs, j)
+		}
+		fresh := claim(jobs)
+		extra := claim(pending[zone])
+		delete(pending, zone)
+		if room := maxSANTargets - sanTargets; len(extra) > room {
+			extra = extra[:room]
+			capped()
+		}
+		sanTargets += len(extra)
+		fresh = append(fresh, extra...)
+		zoneSize[zone] = len(fresh)
+		enumerating = more
+		r.emit(Event{ZoneReady: true, Zone: zone, ZoneTargets: len(fresh), Zones: len(domains)})
+		if cfg.EnumerateFirst && more {
+			held = append(held, fresh...)
+			return
+		}
+		fresh = append(held, fresh...)
+		held = nil
+		if len(fresh) > 0 && scanner.known.Load() == 0 {
+			r.info("Testing connectivity...")
+		}
+		admit(fresh)
+	}
+	for w := 0; w < max(1, cfg.Concurrency); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				j, ok := queue.pop()
+				if !ok {
+					return
+				}
+				o := scanner.scan(j) // queues what its certificates reveal
+				// A scan cut short by cancellation is incomplete: leave it
+				// out, so a resumed run scans that target again.
+				if sctx.Err() == nil {
+					r.checkpointed(cp.SaveTarget(checkpoint.Target{
+						Target: j.target, Zone: j.zone, Keep: o.keep, Result: o.tr, URLs: o.urls, Hints: o.hints,
+					}))
+				}
+				mu.Lock()
+				outcomes = append(outcomes, o)
+				mu.Unlock()
+				queue.finish()
+			}
+		}()
 	}
 
 	for i, root := range domains {
@@ -442,10 +552,13 @@ func (r *Runner) Run(ctx context.Context) (*model.Output, error) {
 		r.checkpointed(cp.SaveZone(root, keys(set)))
 		release(root, keys(set), i < len(domains)-1)
 	}
-	if len(seen) == 0 {
+	tmu.Lock()
+	total := len(seen)
+	tmu.Unlock()
+	if total == 0 {
 		return fail(errors.New("no targets found"))
 	}
-	r.info("Found %d unique targets.", len(seen))
+	r.info("Found %d unique targets.", total)
 	queue.close()
 	wg.Wait()
 	if err := ctx.Err(); err != nil {
@@ -514,12 +627,15 @@ type outcome struct {
 
 // targetScan holds what the per-target workers share.
 type targetScan struct {
-	r        *Runner
-	ctx      context.Context
-	hc       *hints.Collector
-	client   *http.Client
-	work     string
-	ipc      *ipinfo.Client
+	r       *Runner
+	ctx     context.Context
+	hc      *hints.Collector
+	client  *http.Client
+	work    string
+	ipc     *ipinfo.Client
+	domains []string
+	// discover queues the new hostnames on a scanned target's certificates.
+	discover func(j job, certs []model.TLSCertificate)
 	known    atomic.Int32 // targets queued so far; grows while zones are enumerated
 	started  atomic.Int32
 	restored atomic.Int32 // targets taken from the checkpoint, not scanned
@@ -528,14 +644,17 @@ type targetScan struct {
 // targetQueue hands targets to the scan workers. It is unbounded, so queuing a
 // zone's targets never holds up the enumeration of the next zone.
 type targetQueue struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	items  []job
-	closed bool
+	mu      sync.Mutex
+	cond    *sync.Cond
+	items   []job
+	active  int  // handed out and not finished; each may still add targets
+	closed  bool // enumeration is over
+	aborted bool
 }
 
-// job is one target to scan and the zone whose enumeration produced it.
-type job struct{ target, zone string }
+// job is one target to scan, the zone it belongs to, and the host or zone that
+// led to it (empty for a zone itself; see model.TargetResult).
+type job struct{ target, zone, from, via string }
 
 func newTargetQueue() *targetQueue {
 	q := &targetQueue{}
@@ -546,14 +665,23 @@ func newTargetQueue() *targetQueue {
 // push adds targets to the end of the queue.
 func (q *targetQueue) push(targets []job) {
 	q.mu.Lock()
-	if !q.closed {
+	if !q.aborted {
 		q.items = append(q.items, targets...)
 	}
 	q.mu.Unlock()
 	q.cond.Broadcast()
 }
 
-// close marks the end of the targets; workers drain what is queued, then stop.
+// finish reports that a target handed out by pop is done.
+func (q *targetQueue) finish() {
+	q.mu.Lock()
+	q.active--
+	q.mu.Unlock()
+	q.cond.Broadcast()
+}
+
+// close marks the end of enumeration; workers drain what is queued, and what
+// the targets still being scanned add to it, then stop.
 func (q *targetQueue) close() {
 	q.mu.Lock()
 	q.closed = true
@@ -564,7 +692,7 @@ func (q *targetQueue) close() {
 // abort drops what is queued and stops the workers after their current target.
 func (q *targetQueue) abort() {
 	q.mu.Lock()
-	q.closed, q.items = true, nil
+	q.closed, q.aborted, q.items = true, true, nil
 	q.mu.Unlock()
 	q.cond.Broadcast()
 }
@@ -573,13 +701,14 @@ func (q *targetQueue) abort() {
 func (q *targetQueue) pop() (next job, ok bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for len(q.items) == 0 && !q.closed {
+	for len(q.items) == 0 && !q.aborted && (!q.closed || q.active > 0) {
 		q.cond.Wait()
 	}
 	if len(q.items) == 0 {
 		return job{}, false
 	}
 	next, q.items = q.items[0], q.items[1:]
+	q.active++
 	return next, true
 }
 
@@ -606,15 +735,15 @@ func (s *targetScan) scan(j job) (o outcome) {
 			return o
 		}
 		o.tr = model.TargetResult{
-			Target: target, Ports: []int{}, Services: []model.Service{}, TLSCertificates: []model.TLSCertificate{},
-			WAF: waf.Default(), HTTP: model.HTTPResult{Endpoints: []model.HTTPEndpoint{}},
+			Target: target, DiscoveredFrom: j.from, DiscoveredVia: j.via, Ports: []int{}, Services: []model.Service{}, TLSCertificates: []model.TLSCertificate{},
+			VPN: scan.DefaultVPN(), WAF: waf.Default(), HTTP: model.HTTPResult{Endpoints: []model.HTTPEndpoint{}},
 			NSE: []model.NSEEntry{}, HostNSE: []model.HostNSE{},
 		}
 		o.keep = true
 		r.done(o.tr, s.hc)
 		return o
 	}
-	part := model.TargetResult{Target: target, IPAddress: ip, Resolved: true}
+	part := model.TargetResult{Target: target, DiscoveredFrom: j.from, DiscoveredVia: j.via, IPAddress: ip, Resolved: true}
 	r.stage(target, Stages[1], part)
 	nm := scan.Host(ctx, r.Exec, cfg, s.work, target)
 	part.Ports, part.Services, part.Connected = nm.OpenPorts, nm.Services, len(nm.OpenPorts) > 0
@@ -622,10 +751,22 @@ func (s *targetScan) scan(j job) (o outcome) {
 	for _, e := range nm.Errors {
 		r.warn("%s: %s", target, e)
 	}
-	r.stage(target, Stages[2], part)
-	certs := tlsinfo.Scan(ctx, target, nm.OpenPorts)
-	part.TLSCertificates = certs
+	vpn := scan.DefaultVPN()
+	if cfg.VPN {
+		r.stage(target, Stages[2], part)
+		vpn = scan.VPN(ctx, r.Exec, cfg, s.work, target)
+		for _, e := range vpn.Errors {
+			r.warn("%s: %s", target, e)
+		}
+	}
+	part.VPN = vpn
 	r.stage(target, Stages[3], part)
+	certs := tlsinfo.Scan(ctx, target, nm.OpenPorts)
+	for i := range certs {
+		certs[i].SANFindings = tlsinfo.AssessNames(target, s.domains, certs[i])
+	}
+	part.TLSCertificates = certs
+	r.stage(target, Stages[4], part)
 	w := waf.Scan(ctx, r.Exec, cfg, target, nm.OpenPorts)
 	part.WAF = w
 	cands := httpev.Candidates(target, nm.OpenPorts, nm.Services)
@@ -636,31 +777,34 @@ func (s *targetScan) scan(j job) (o outcome) {
 	if cfg.HTTPEvidence {
 		httpRes.Checked = true
 		part.HTTP = httpRes
-		r.stage(target, Stages[4], part)
+		r.stage(target, Stages[5], part)
 		for _, c := range cands {
 			r.sleep(ctx)
 			ep := httpev.Fetch(ctx, s.client, c, httpev.Checks{Node2Shell: cfg.Node2Shell, NemesIIS: cfg.NemesIIS})
 			hc.HTTP(ep)
 			httpRes.Endpoints = append(httpRes.Endpoints, ep)
 			part.HTTP = httpRes
-			r.stage(target, Stages[4], part)
+			r.stage(target, Stages[5], part)
 		}
 	}
-	r.stage(target, Stages[5], part)
+	r.stage(target, Stages[6], part)
 	hc.Exposure(target, nm.OpenPorts)
+	hc.VPN(target, vpn)
 	if cfg.ServiceVersion {
 		hc.ServiceVersion(target, nm.Services)
 	}
 	hc.TLS(target, certs)
+	hc.CertificateNames(target, certs)
+	s.discover(j, certs)
 	o.hints = hc.All()
 	s.hc.Merge(o.hints)
 	o.tr = model.TargetResult{
-		Target: target, IPAddress: ip, Resolved: true, Connected: len(nm.OpenPorts) > 0,
-		Ports: nm.OpenPorts, Services: nm.Services, TLSCertificates: certs, WAF: w, HTTP: httpRes,
+		Target: target, DiscoveredFrom: j.from, DiscoveredVia: j.via, IPAddress: ip, Resolved: true, Connected: len(nm.OpenPorts) > 0,
+		Ports: nm.OpenPorts, Services: nm.Services, TLSCertificates: certs, VPN: vpn, WAF: w, HTTP: httpRes,
 		NSE: nm.NSE, HostNSE: nm.HostNSE, ScanErrors: nm.Errors,
 		WebServer: httpev.WebServer(cands, httpRes.Endpoints),
 	}
-	if cfg.ConnectedOnly && !o.tr.Connected {
+	if cfg.ConnectedOnly && !o.tr.Connected && len(vpn.Open()) == 0 {
 		r.sleep(ctx)
 		return o
 	}
@@ -677,6 +821,9 @@ func toolMetadata(cfg *config.Config, excluded int) model.ToolMetadata {
 	feat := model.NewOrdered[bool]()
 	feat.Set("node2shell", cfg.Node2Shell)
 	feat.Set("nemesiis", cfg.NemesIIS)
+	feat.Set("php2shell", cfg.PHP2Shell || cfg.HTTPEvidence)
+	feat.Set("vpn", cfg.VPN)
+	feat.Set("san_scan", !cfg.SkipSANs)
 	feat.Set("service_version", cfg.ServiceVersion)
 	feat.Set("nse", cfg.NSE)
 	feat.Set("http_evidence", cfg.HTTPEvidence)
@@ -707,6 +854,17 @@ func toolMetadata(cfg *config.Config, excluded int) model.ToolMetadata {
 			"Prioritization hints are advisory and do not replace analyst judgment.",
 		},
 	}
+}
+
+// zoneOf is the most specific zone name belongs to, or "".
+func zoneOf(name string, zones []string) string {
+	best := ""
+	for _, z := range zones {
+		if tlsinfo.Under(name, z) && len(z) > len(best) {
+			best = z
+		}
+	}
+	return best
 }
 
 func addAll(set map[string]bool, items []string) {

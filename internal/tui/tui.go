@@ -99,6 +99,7 @@ type Model struct {
 	// view lists the targets shown, as indexes into out.Results, after the
 	// search, filters and sort order are applied.
 	view       []int
+	tree       []string      // the branch drawn before each row of view
 	viewOut    *model.Output // the results view was computed from
 	viewLen    int           // and how many targets they held then
 	worst      []string      // worst open severity of each result then, "" for none
@@ -441,12 +442,13 @@ func (m Model) updateRunning(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.out = &model.Output{}
 				m.live = true
 			}
+			sel, _ := m.selected() // before the results change under the cursor
 			m.store.Apply(msg.Done)
 			m.out.Results = append(m.out.Results, *msg.Done)
 			// Targets finish in any order when several are scanned at once.
 			sort.SliceStable(m.out.Results, func(i, j int) bool { return m.out.Results[i].Target < m.out.Results[j].Target })
 			m.out.PrioritizationHint = msg.Hints
-			m.rebuildView()
+			m.rebuildViewOn(sel.Target)
 			if m.browse {
 				m.resizeDetail()
 				m.refreshDetailKeepScroll() // keep the viewport where the user is reading
@@ -711,8 +713,10 @@ const listStep = 4
 func (m *Model) listWidth() int {
 	w := 28
 	if m.out != nil {
-		for _, r := range m.out.Results {
-			w = max(w, len(r.Target)+5)
+		view, tree := m.rows()
+		for i, idx := range view {
+			r := m.out.Results[idx]
+			w = max(w, len(r.Target)+xansi.StringWidth(tree[i])+len(sanTag(r))+5)
 		}
 	}
 	w = min(w, max(20, m.width/3)) + m.listDelta
@@ -1032,7 +1036,7 @@ func (m Model) resultsBody() string {
 		start = m.cursor - listRows + 1
 	}
 	var rows []string
-	view := m.listed()
+	view, tree := m.rows()
 	worst := m.worst
 	if len(worst) != len(m.out.Results) {
 		worst = worstSeverities(m.out)
@@ -1040,14 +1044,15 @@ func (m Model) resultsBody() string {
 	for i := start; i < len(view) && i < start+listRows; i++ {
 		r := m.out.Results[view[i]]
 		dot := marker(r, worst[view[i]])
-		// Pane content is lw-2 wide (padding); the marker, dot and space take 3.
-		name := xansi.Truncate(r.Target, lw-5, "…")
-		line := dot + " " + name
+		// Pane content is lw-2 wide (padding); the marker, dot and space take
+		// 3, and the branch and tag their own width.
+		branch, tag := tree[i], sanTag(r)
+		name := xansi.Truncate(r.Target, max(4, lw-5-xansi.StringWidth(branch)-len(tag)), "…")
+		bar := " "
 		if i == m.cursor {
-			line = styleSelected.Render("▌") + dot + " " + styleSelected.Render(name)
-		} else {
-			line = " " + line
+			bar, name = styleSelected.Render("▌"), styleSelected.Render(name)
 		}
+		line := xansi.Truncate(bar+styleSubtle.Render(branch)+dot+" "+name+styleSubtle.Render(tag), lw-2, "…")
 		rows = append(rows, line)
 	}
 	if len(rows) == 0 {

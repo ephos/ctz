@@ -8,12 +8,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
 
 const (
-	DefaultPorts            = "20,21,22,23,25,53,80,88,111,135,139,389,443,445,464,593,636,1433,1521,2049,2379,2380,3268,3269,3306,3389,5432,5672,5900,5985,5986,6379,6443,8000,8080,8081,8433,8443,9000,9200,9389,10250,27017"
+	DefaultPorts            = "20,21,22,23,25,53,80,88,111,135,139,389,443,445,464,593,636,1433,1521,1723,2049,2379,2380,3268,3269,3306,3389,5432,5672,5900,5985,5986,6379,6443,8000,8080,8081,8433,8443,9000,9200,9389,10250,27017"
 	DefaultNSEScripts       = "default,safe"
 	DefaultNucleiSeverities = "info,low,medium,high,critical"
 	DefaultZapImage         = "ghcr.io/zaproxy/zaproxy:stable"
@@ -44,6 +45,10 @@ type Config struct {
 	VhostScheme   string
 	VhostURL      string
 
+	// SkipSANs leaves hostnames found on certificates unscanned. By default
+	// those under the supplied zones are scanned like enumerated ones.
+	SkipSANs bool
+
 	WAF            bool
 	IPInfo         bool
 	IPInfoKey      string `json:"-"` // secret; overrides $IPINFO_API_KEY. Never serialize or log.
@@ -56,6 +61,11 @@ type Config struct {
 	HTTPTimeout  int
 	Node2Shell   bool // needs HTTPEvidence; see ApplyImplied
 	NemesIIS     bool // needs HTTPEvidence; see ApplyImplied
+	// PHP2Shell only turns HTTPEvidence on: the PHP banner check is part of it.
+	PHP2Shell bool
+
+	// VPN probes the VPN UDP ports and adds PPTPPort to Ports. Needs root.
+	VPN bool
 
 	Nuclei           bool
 	NucleiSeverities string
@@ -106,13 +116,19 @@ func Default() Config {
 
 // ApplyImplied turns on the features that enabled options depend on.
 func (c *Config) ApplyImplied() {
-	if c.Node2Shell || c.NemesIIS {
+	if c.Node2Shell || c.NemesIIS || c.PHP2Shell {
 		c.HTTPEvidence = true
 	}
 	if c.NucleiHeadless {
 		c.Nuclei = true
 	}
 }
+
+// PPTPPort is the TCP port --vpn adds to the port list.
+const PPTPPort = "1723"
+
+// geteuid is replaced in tests.
+var geteuid = os.Geteuid
 
 // MaxConcurrency caps --concurrency.
 const MaxConcurrency = 32
@@ -208,6 +224,14 @@ func (c *Config) Validate() error {
 		}
 	}
 	c.Ports = strings.ReplaceAll(c.Ports, " ", "")
+	if c.VPN {
+		if geteuid() != 0 {
+			return errors.New("--vpn requires root because nmap UDP scans need raw sockets; re-run with sudo")
+		}
+		if !slices.Contains(strings.Split(c.Ports, ","), PPTPPort) {
+			c.Ports += "," + PPTPPort
+		}
+	}
 	return nil
 }
 

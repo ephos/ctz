@@ -44,6 +44,8 @@ ctz -d example.com -wl default             # embedded DNS wordlist
 ctz -df domains.txt -wl wordlist.txt -oj
 ctz -d example.com -oj -sv -he -nu -zap
 ctz -d example.com -p 22,80,443 -oj -od ./results
+ctz -d example.com -oj --php2shell
+sudo ctz -d example.com -oj --vpn
 ```
 
 ## Long scans: checkpoint and resume
@@ -71,7 +73,7 @@ ctz -df domains.txt -sv -he -oj --concurrency 4 --resume   # continues
   progress is never overwritten by accident. `--restart` discards it.
 - A checkpoint is resumed only with the same zones and the same options that
   shape a target's result (ports, `-sv`, `--nse`, `-he`, `--node2shell`,
-  `--nemesiis`, `--waf`, `--ipinfo`, enumeration options, `--connected-only`).
+  `--nemesiis`, `--vpn`, `--skip-sans`, `--waf`, `--ipinfo`, enumeration options, `--connected-only`).
   Otherwise ctz stops and lists what differs. Concurrency, rate delay and the
   nuclei, ZAP and whois options may change between runs.
 - The checkpoint is deleted once the final results have been written.
@@ -112,7 +114,7 @@ Differences from the script:
   default is 1, like the script; the TUI defaults to 4. `--rate-delay` still
   applies within each target.
 - `--connected-only` (`-co`) leaves targets that did not resolve, or that have
-  no open ports, out of `results` on stdout and in the saved file.
+  no open TCP port and no VPN reply, out of `results` on stdout and in the saved file.
   `tool_metadata.excluded_targets` says how many were left out. The TUI has the
   same option as **Connected targets only**, and its results header shows the
   count.
@@ -145,15 +147,12 @@ Differences from the script:
 - As in the script, setting a dependent option implies its feature
   (`--vhost-wordlist`/`--vhost-url` → `--vhosts`, `--nse-scripts` → `--nse`,
   `--nuclei-severities`/`--nuclei-templates`/`--nuclei-headless` → `--nuclei`,
-  `--node2shell`/`--nemesiis` → `--http-evidence`, any `--zap-*` → `--zap`).
+  `--node2shell`/`--nemesiis`/`--php2shell` → `--http-evidence`, any `--zap-*` → `--zap`).
 - The Optimizely templates are embedded: `--nuclei-templates optimizely` selects
   them; any other value is passed to nuclei as a path (use `./optimizely` for a
   directory of that name).
 - `--node2shell` reads only the `Server`, `X-Powered-By`, `X-Node-Version` and
-  `X-Nodejs-Version` headers and ignores absent ones. The script counts an absent
-  `X-Node-Version` as a Node.js indicator, so it reports
-  `runtime_version_unknown` where ctz reports `inconclusive` or
-  `patched_version_indicated`.
+  `X-Nodejs-Version` headers and ignores absent ones, as the script does.
 - HTTP evidence never follows a redirect that leaves the supplied domains; the
   redirect response itself is recorded. The script follows redirects anywhere.
 - Domains and discovered names must be plain DNS names; anything else is
@@ -194,8 +193,11 @@ ctz -df domains.txt --nemesiis -sv -oj
 ```
 
 Lists servers that need the NemesIIS patch (CVE-2026-142748, ASP.NET on .NET
-Framework) verified. This check is not in the original script. It adds a
-`nemesiis` object to each HTTP endpoint and a hint for every match:
+Framework) verified. The script's `--nemesiis` differs: it reads headers only,
+names its assessments `potentially_exposed`, `iis_aspnet_enablement_unknown` and
+`not_indicated`, counts `X-Powered-By: ASP.NET` as .NET Framework, and gives no
+hint for IIS alone. ctz adds a `nemesiis` object to each HTTP endpoint and a hint
+for every match:
 
 | Assessment | Evidence | Hint |
 | --- | --- | --- |
@@ -211,6 +213,63 @@ records cookie names but not values. `legacy_server` is true for IIS older than 
 (before Windows Server 2016), which may have no fix. `-sv` adds nmap's evidence
 for servers that hide their headers. See the
 [CISA alert](https://www.cisa.gov/news-events/alerts/2026/12/10/critical-vulnerabilities-impacting-aspnet-and-net-framework-require-immediate-patching).
+
+### PHP2Shell
+
+`--php2shell` turns on `--http-evidence`, which always includes the PHP banner
+check. Findings for CVE-2026-109618 and CVE-2026-109619 have `"name": "PHP2Shell"`
+in `php_cve_findings`. The November 2026 flaws ctz also tracks have no `name`. See
+[the version table](#php-versions). A server that hides its PHP version, or shows
+only `PHP/7.4`, cannot be flagged.
+
+### VPN exposure
+
+```console
+sudo ctz -d example.com -oj -sv --vpn
+```
+
+PPTP (TCP 1723) is in the default port list. `--vpn` adds it to a custom `--ports`
+list and also probes UDP 500 (IKE), 1701 (L2TP) and 4500 (IPsec NAT-T). It needs
+root, because nmap UDP scans use raw sockets. Under `sudo`, saved files belong to
+root and sign-offs are read from root's configuration directory.
+
+Results are in each target's `vpn.udp_ports`, apart from the TCP-only `ports`,
+`services` and `connected`. Scan problems are in `vpn.errors`.
+
+| State | Meaning | Hint |
+| --- | --- | --- |
+| `open` | the service replied | L2TP medium, others info |
+| `open\|filtered` | no reply: open or silently firewalled, so inconclusive | none |
+| `closed`, `filtered` | an ICMP unreachable came back | none |
+
+An open TCP 1723 gives a high hint. It does not test GRE (IP protocol 47), which
+PPTP also needs. Many L2TP/IPsec servers accept L2TP only inside the tunnel, so
+UDP 1701 may stay silent even when L2TP is in use. `-sv` and `--nse` also apply to
+the UDP scan.
+
+### Certificate SANs
+
+New hostnames on a scanned host's certificate are scanned too when they are under
+one of the supplied domains, and so are the names on *their* certificates, until
+nothing new turns up (at most 500 per scan). Each hostname is scanned once.
+Wildcards are not hostnames, so they are only reported. `--skip-sans` turns the
+extra scanning off. This is not in the original script.
+
+A certificate can list anyone's domains, so names outside the supplied domains are
+**never scanned**. They are called out instead, in the certificate's `san_findings`
+and as `Certificate Names` hints:
+
+| `kind` | Meaning | Severity |
+| --- | --- | --- |
+| `unrelated_domain` | a completely different domain | low; medium if no name on the certificate is related to the host |
+| `internal_name` | a private name or address (`.local`, `.corp`, `10.x`, a single label) | low |
+| `sibling_domain` | the same name under another suffix (`example.net` for `example.com`) | info |
+
+Shared CDN and hosting certificates are a common, harmless cause of unrelated
+names. To scan such a domain, add it to `--domains-file`.
+
+Each result records how it was found: `discovered_from` names the host or domain and
+`discovered_via` is `enumeration` or `certificate_san`. Supplied domains have neither.
 
 ### Optimizely detection
 
@@ -249,7 +308,8 @@ on short terminals.
 Each toggle has its settings underneath it: NSE script set; vhost wordlist,
 scheme and base URL; nuclei severities and templates; ZAP image, spider
 minutes, timeout and max endpoints. Editing one of these turns its toggle on
-(the same implication the CLI applies), so what you see is what runs. Node2Shell
+(the same implication the CLI applies), so what you see is what runs. PHP2Shell
+is part of HTTP evidence, so the two are always on or off together. Node2Shell
 and NemesIIS turn HTTP evidence on and Nuclei headless turns Nuclei on; switching the parent
 off switches them off.
 
@@ -257,7 +317,7 @@ Defaults:
 
 | Option | Default |
 | --- | --- |
-| Service versions, HTTP evidence, Save JSON | on |
+| Scan certificate SANs, Service versions, HTTP evidence, PHP2Shell, Save JSON | on |
 | Connected targets only | off |
 | Concurrency | 4 |
 | Enumerate all zones first | off |
@@ -265,7 +325,7 @@ Defaults:
 | Registration (RDAP/whois) | on if `whois` is installed |
 | DNS wordlist | `default` (embedded list, enables `dnsx` brute-force) if `dnsx` is installed, else empty |
 | ipinfo.io | on if `$IPINFO_API_KEY` is set |
-| NSE scripts, Node2Shell, NemesIIS, Nuclei, Nuclei headless, ZAP, Vhost enumeration | off |
+| VPN exposure (needs root; `ctrl+a` skips it otherwise), NSE scripts, Node2Shell, NemesIIS, Nuclei, Nuclei headless, ZAP, Vhost enumeration | off |
 
 Options that need an extra tool start off unless the tool is present, so a
 default run never stops on a missing dependency. NSE stays off because it is the
@@ -306,6 +366,12 @@ is a single bar. `tab` reviews finished targets; `esc` cancels.
 | `n` | new scan |
 | `d` | dependency check |
 | `q` | quit |
+
+The list is a tree. Enumerated hosts sit under their domain, and a host found on a
+certificate sits under the host that presented it, tagged `SAN`. When a filter hides
+a parent, its children move up to the nearest host still listed. Sorting by worst
+finding keeps each group together and ranks it by its worst host. Scans saved before
+this was recorded show a flat list.
 
 The marker before each target shows its state by shape (`●` has open ports, `?`
 something still to verify, `○` no open ports or did not resolve) and its worst
@@ -389,6 +455,8 @@ The JSON has `"detected": true` with the product `unknown`.
 Card borders turn amber or red when something in them needs attention. The
 Summary only repeats data already collected, so sections for features that
 were not run show "not checked" or "none identified" rather than a result.
+
+#### PHP versions
 
 The Overview tab shows a `PHP` line whenever HTTP evidence ran: the version from the
 `Server` / `X-Powered-By` banner and whether it falls in the range flagged for

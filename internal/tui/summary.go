@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	xansi "github.com/charmbracelet/x/ansi"
 
 	"ctz/internal/model"
 	"ctz/internal/scan"
@@ -92,6 +93,9 @@ func badges(r model.TargetResult) []string {
 		out = append(out, pill("● CONNECTED", colGood))
 	} else {
 		out = append(out, pill("○ NO OPEN PORTS", colWarn))
+	}
+	for _, p := range r.VPN.Open() {
+		out = append(out, pill(fmt.Sprintf("VPN %s %d/udp", strings.ToUpper(p.VPNService), p.Port), colInfo))
 	}
 	switch worst := worstCert(r); {
 	case len(r.TLSCertificates) == 0:
@@ -258,6 +262,9 @@ func tlsCard(r model.TargetResult, w int) string {
 			body = append(body, styleGood.Render("✓ covers "+r.Target)+styleSubtle.Render(fmt.Sprintf("  (%d name(s))", len(c.SubjectAlternativeNames))))
 		} else {
 			body = append(body, styleWarn.Render("✗ does not cover "+r.Target))
+		}
+		for _, l := range oddNames(c) {
+			body = append(body, styleWarn.Render("! "+xansi.Truncate(l, max(20, w-8), "…")))
 		}
 	}
 	border := lipgloss.TerminalColor(colGood)

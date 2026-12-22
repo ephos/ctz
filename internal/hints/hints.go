@@ -22,6 +22,7 @@ var serviceExposure = map[int]exposure{
 	5986:  {"winrm", "External WinRM over TLS service is reachable.", "high"},
 	1433:  {"database", "External Microsoft SQL Server service is reachable.", "high"},
 	1521:  {"database", "External Oracle database service is reachable.", "high"},
+	1723:  {"vpn", "External PPTP VPN service is reachable.", "high"},
 	2379:  {"etcd", "External etcd service is reachable.", "high"},
 	2380:  {"etcd", "External etcd peer service is reachable.", "high"},
 	3306:  {"database", "External MySQL service is reachable.", "high"},
@@ -77,6 +78,28 @@ func (c *Collector) Exposure(target string, openPorts []int) {
 	}
 }
 
+var vpnExposure = map[int]exposure{
+	500:  {"vpn", "External IKE/IPsec service responded.", "info"},
+	1701: {"vpn", "External L2TP service responded outside IPsec.", "medium"},
+	4500: {"vpn", "External IPsec NAT-T service responded.", "info"},
+}
+
+// VPN adds hints for VPN services that replied over UDP. A port that did not
+// reply ("open|filtered") is not evidence of a service.
+func (c *Collector) VPN(target string, vpn model.VPNResult) {
+	for _, p := range vpn.Open() {
+		e, ok := vpnExposure[p.Port]
+		if !ok {
+			continue
+		}
+		c.Add(model.Hint{
+			Target: target, Port: intp(p.Port), SeverityHint: e.severity, Category: e.category, Reason: e.reason,
+			Validation: "Confirm the VPN endpoint is expected and review its protocol, authentication, and encryption settings.",
+			Evidence:   map[string]any{"protocol": "udp", "service": p.VPNService, "state": p.State, "reason": p.Reason},
+		})
+	}
+}
+
 // ServiceVersion adds info hints for observed product/version evidence.
 func (c *Collector) ServiceVersion(target string, services []model.Service) {
 	for _, s := range services {
@@ -121,6 +144,56 @@ func (c *Collector) TLS(target string, certs []model.TLSCertificate) {
 	}
 }
 
+// CertificateNames adds hints for certificate names that do not fit the target.
+func (c *Collector) CertificateNames(target string, certs []model.TLSCertificate) {
+	for _, cert := range certs {
+		names, foreign := map[string][]string{}, map[string]bool{}
+		for _, f := range cert.SANFindings {
+			names[f.Kind] = append(names[f.Kind], f.Name)
+			foreign[f.Name] = f.Kind != model.SANSibling
+		}
+		add := func(kind, sev, reason, validation string) {
+			h := model.Hint{
+				Target: target, SeverityHint: sev, Category: "Certificate Names", Reason: reason, Validation: validation,
+				Evidence: map[string]any{"names": names[kind], "kind": kind, "thumbprint": cert.Thumbprint, "ports": cert.Ports},
+			}
+			if len(cert.Ports) > 0 {
+				h.Port = intp(cert.Ports[0])
+			}
+			c.Add(h)
+		}
+		if l := names[model.SANUnrelated]; len(l) > 0 {
+			own := false // does any name belong to the target's organization?
+			for _, n := range cert.SubjectAlternativeNames {
+				own = own || !foreign[strings.TrimSuffix(strings.ToLower(strings.TrimSpace(n)), ".")]
+			}
+			const check = "Confirm who controls the host and certificate. Shared CDN or hosting certificates are a common cause; a stale DNS record pointing at someone else's server is another. These names were not scanned."
+			if own {
+				add(model.SANUnrelated, "low", "Certificate also lists unrelated domains: "+someNames(l)+".", check)
+			} else {
+				add(model.SANUnrelated, "medium", "Certificate is for other domains only, none related to this target: "+someNames(l)+".", check)
+			}
+		}
+		if l := names[model.SANInternal]; len(l) > 0 {
+			add(model.SANInternal, "low", "Certificate discloses internal names or addresses: "+someNames(l)+".",
+				"Confirm whether the internal names are meant to be public and whether this service should be reachable externally.")
+		}
+		if l := names[model.SANSibling]; len(l) > 0 {
+			add(model.SANSibling, "info", "Certificate lists the same name under other top-level domains: "+someNames(l)+".",
+				"Confirm ownership; these domains were not scanned and may belong in scope.")
+		}
+	}
+}
+
+// someNames lists the first few names and counts the rest.
+func someNames(l []string) string {
+	const most = 5
+	if len(l) <= most {
+		return strings.Join(l, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(l[:most], ", "), len(l)-most)
+}
+
 // HTTP adds NemesIIS, Node2Shell, PHP CVE and security-header hints for one endpoint.
 func (c *Collector) HTTP(ep model.HTTPEndpoint) {
 	if n := ep.NemesIIS; n != nil {
@@ -149,9 +222,13 @@ func (c *Collector) HTTP(ep model.HTTPEndpoint) {
 		})
 	}
 	for _, f := range ep.PHPCVEFindings {
+		flaw := f.CVE
+		if f.Name != "" {
+			flaw = fmt.Sprintf("%s (%s)", f.Name, f.CVE)
+		}
 		c.Add(model.Hint{
 			Target: ep.URL, Port: intp(ep.Port), SeverityHint: "high", Category: "PHP CVE Exposure",
-			Reason:     fmt.Sprintf("PHP %s banner indicates potential %s exposure; requires validation.", f.Version, f.CVE),
+			Reason:     fmt.Sprintf("PHP %s banner indicates potential %s exposure; requires validation.", f.Version, flaw),
 			Validation: f.Validation, Evidence: f,
 		})
 	}

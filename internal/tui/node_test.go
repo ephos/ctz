@@ -66,3 +66,41 @@ func TestNemesIISInResults(t *testing.T) {
 		}
 	}
 }
+
+func TestPHP2ShellFollowsHTTPEvidence(t *testing.T) {
+	f := newFormFor(func(string) (string, error) { return "", errors.New("missing") }, func(string) string { return "" })
+	press := func(label string) {
+		f.cursor, _ = fieldByLabel(t, f, label)
+		f.update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	}
+	check := func(step string, want bool) {
+		t.Helper()
+		_, php := fieldByLabel(t, f, "PHP2Shell")
+		_, http := fieldByLabel(t, f, "HTTP evidence")
+		if php.on != want || http.on != want {
+			t.Errorf("%s: PHP2Shell %v, HTTP evidence %v, want both %v", step, php.on, http.on, want)
+		}
+	}
+	check("default", true)
+	press("PHP2Shell") // part of HTTP evidence, so it cannot be off alone
+	check("PHP2Shell pressed while on", true)
+	press("HTTP evidence")
+	check("HTTP evidence off", false)
+	press("PHP2Shell")
+	check("PHP2Shell on", true)
+	press("HTTP evidence")
+	press("Node2Shell") // turns HTTP evidence on
+	check("Node2Shell on", true)
+}
+
+func TestVPNInResults(t *testing.T) {
+	r := model.TargetResult{Target: "vpn.example.com", Resolved: true, VPN: model.VPNResult{Checked: true, UDPPorts: []model.VPNPort{
+		{Service: model.Service{Port: 500, Protocol: "udp", State: "open"}, VPNService: "ike"},
+		{Service: model.Service{Port: 1701, Protocol: "udp", State: "open|filtered"}, VPNService: "l2tp"}}}}
+	if v := ansi.ReplaceAllString(renderOverview(r, nseRun{}, 100), ""); !strings.Contains(v, "500 ike open · 1701 l2tp no reply") {
+		t.Errorf("overview:\n%s", v)
+	}
+	if v := ansi.ReplaceAllString(strings.Join(badges(r), " "), ""); !strings.Contains(v, "VPN IKE 500/udp") || strings.Contains(v, "L2TP") {
+		t.Errorf("badges: %s", v)
+	}
+}
