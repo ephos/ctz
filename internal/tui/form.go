@@ -28,12 +28,13 @@ type field struct {
 	input  textinput.Model
 	on     bool
 	secret bool // masked input, drawn as a bordered box
-	output bool // not a scan option; ctrl+a leaves it alone
+	output bool // ctrl+a leaves it alone: not a scan option, or not usable now
 	// implies names the toggle that switches on when this text field is edited
 	// away from base, like the CLI's "implies --vhosts" style flags. On a toggle
 	// it names the parent toggle that must be on whenever this one is.
 	implies string
 	base    string
+	always  bool // a child toggle that runs whenever its parent does
 	toggle  func(c *config.Config, on bool)
 	text    func(c *config.Config, v string) error
 }
@@ -102,7 +103,11 @@ func childToggle(parent string, fd *field) *field {
 // flip switches a toggle, keeping parents on while a child is on and turning
 // children off with their parent, so what the form shows is what runs.
 func (f *form) flip(fd *field) {
+	if fd.always && fd.on {
+		return // part of its parent; turn that off instead
+	}
 	fd.on = !fd.on
+	defer f.syncAlways()
 	for _, o := range f.fields {
 		if o.kind != kindToggle {
 			continue
@@ -114,6 +119,32 @@ func (f *form) flip(fd *field) {
 			o.on = false
 		}
 	}
+}
+
+// alwaysToggle is a childToggle for a check that is part of its parent, so the
+// two are always on or off together.
+func alwaysToggle(parent string, fd *field) *field {
+	fd.always = true
+	return childToggle(parent, fd)
+}
+
+// syncAlways makes every alwaysToggle match its parent.
+func (f *form) syncAlways() {
+	for _, fd := range f.fields {
+		for _, p := range f.fields {
+			if fd.always && p.kind == kindToggle && p.label == fd.implies {
+				fd.on = p.on
+			}
+		}
+	}
+}
+
+// vpnToggle is left out of ctrl+a when ctz is not root: the scan would refuse
+// to start with it on.
+func vpnToggle() *field {
+	fd := toggleField("VPN exposure", "PPTP on TCP 1723, IKE/IPsec and L2TP on UDP 500, 1701, 4500; needs root (sudo)", false, func(c *config.Config, on bool) { c.VPN = on })
+	fd.output = os.Geteuid() != 0
+	return fd
 }
 
 func outputToggle(fd *field) *field {
@@ -186,10 +217,13 @@ func newFormFor(lookPath func(string) (string, error), getenv func(string) strin
 		impliesToggle("Vhost enumeration", textField("Vhost wordlist", "setting this turns Vhost enumeration on", "bundled", "", strSet(func(c *config.Config, v string) { c.VhostWordlist = v })))[0],
 		textField("Vhost scheme", "http or https", "", d.VhostScheme, strSet(func(c *config.Config, v string) { c.VhostScheme = v })),
 		impliesToggle("Vhost enumeration", textField("Vhost base URL", "setting this turns Vhost enumeration on; useful if the zone does not resolve", "optional", "", strSet(func(c *config.Config, v string) { c.VhostURL = v })))[0],
+		toggleField("Scan certificate SANs", "scan new hostnames found on certificates, inside the supplied domains only; others are reported", true, func(c *config.Config, on bool) { c.SkipSANs = !on }),
 		toggleField("Service versions", "nmap -sV --version-light", true, func(c *config.Config, on bool) { c.ServiceVersion = on }),
 		toggleField("NSE scripts", "nmap NSE scripts (slower; some may error on busy hosts)", false, func(c *config.Config, on bool) { c.NSE = on }),
 		impliesToggle("NSE scripts", textField("NSE script set", "editing this turns NSE scripts on", "", d.NSEScripts, strSet(func(c *config.Config, v string) { c.NSEScripts = v })))[0],
+		vpnToggle(),
 		toggleField("HTTP evidence", "GET endpoints, assess security headers", true, func(c *config.Config, on bool) { c.HTTPEvidence = on }),
+		alwaysToggle("HTTP evidence", toggleField("PHP2Shell", "CVE-2026-109618/109619 and later PHP flaws, from version banners; always runs with HTTP evidence", true, func(c *config.Config, on bool) { c.PHP2Shell = on })),
 		childToggle("HTTP evidence", toggleField("Node2Shell", "CVE-2026-111497 banner check; stays inside the supplied domains; needs HTTP evidence", false, func(c *config.Config, on bool) { c.Node2Shell = on })),
 		childToggle("HTTP evidence", toggleField("NemesIIS", "list IIS/ASP.NET servers to check for the CVE-2026-142748 patch; needs HTTP evidence", false, func(c *config.Config, on bool) { c.NemesIIS = on })),
 		toggleField("WAF detection", "wafw00f on web endpoints", have("wafw00f"), func(c *config.Config, on bool) { c.WAF = on }),

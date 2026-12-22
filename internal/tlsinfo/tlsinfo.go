@@ -76,6 +76,10 @@ func Read(ctx context.Context, host string, port int) *model.TLSCertificate {
 	if sans == nil {
 		sans = []string{}
 	}
+	var ips []string
+	for _, ip := range c.IPAddresses {
+		ips = append(ips, ip.String())
+	}
 	var issuer, subject pkix.RDNSequence
 	_, _ = asn1Unmarshal(c.RawIssuer, &issuer)
 	_, _ = asn1Unmarshal(c.RawSubject, &subject)
@@ -84,6 +88,7 @@ func Read(ctx context.Context, host string, port int) *model.TLSCertificate {
 		Issuer:                  FormatName(issuer),
 		Subject:                 FormatName(subject),
 		SubjectAlternativeNames: sans,
+		SubjectAlternativeIPs:   ips,
 		Thumbprint:              strings.ToUpper(hex.EncodeToString(sum[:])),
 		Expiration:              exp,
 		Expired:                 expired,

@@ -36,11 +36,12 @@ func targetRank(r model.TargetResult, hs []model.Hint) int {
 }
 
 // computeView returns the targets to list, as indexes into out.Results,
-// after the search, filters and sort order are applied.
-func (m *Model) computeView() []int {
+// after the search, filters and sort order are applied, and the tree branch to
+// draw before each.
+func (m *Model) computeView() ([]int, []string) {
 	view := []int{}
 	if m.out == nil {
-		return view
+		return view, nil
 	}
 	query := strings.ToLower(strings.TrimSpace(m.search.Value()))
 	ranks := make([]int, len(m.out.Results))
@@ -57,10 +58,104 @@ func (m *Model) computeView() []int {
 			view = append(view, i)
 		}
 	}
-	if m.bySeverity {
-		sort.SliceStable(view, func(a, b int) bool { return ranks[view[a]] > ranks[view[b]] })
+	if !m.bySeverity {
+		ranks = nil
 	}
-	return view
+	return treeOrder(m.out.Results, view, ranks)
+}
+
+// treeOrder arranges the listed results so that each follows the target it was
+// discovered from, and returns the branch to draw before each. A target whose
+// parent is not listed goes under its nearest listed ancestor, or at the top
+// level. With ranks, targets that share a parent are ordered by the highest
+// rank in their group, so a group stays together and moves as one.
+func treeOrder(rs []model.TargetResult, listed []int, ranks []int) (view []int, branches []string) {
+	byName := make(map[string]int, len(rs))
+	for i, r := range rs {
+		byName[strings.ToLower(r.Target)] = i
+	}
+	shown := make(map[int]bool, len(listed))
+	for _, i := range listed {
+		shown[i] = true
+	}
+	const top = -1
+	children := map[int][]int{}
+	for _, i := range listed {
+		parent, at := top, i
+		for visited := map[int]bool{i: true}; ; {
+			p, ok := byName[strings.ToLower(rs[at].DiscoveredFrom)]
+			if !ok || visited[p] {
+				break
+			}
+			if shown[p] {
+				parent = p
+				break
+			}
+			visited[p] = true
+			at = p
+		}
+		children[parent] = append(children[parent], i)
+	}
+	group := map[int]int{} // highest rank in each target's group
+	var rate func(i int) int
+	rate = func(i int) int {
+		if g, ok := group[i]; ok {
+			return g
+		}
+		group[i] = ranks[i]
+		for _, c := range children[i] {
+			group[i] = max(group[i], rate(c))
+		}
+		return group[i]
+	}
+	view = make([]int, 0, len(listed))
+	placed := map[int]bool{}
+	var walk func(items []int, indent string, root bool)
+	walk = func(items []int, indent string, root bool) {
+		if ranks != nil {
+			sort.SliceStable(items, func(a, b int) bool { return rate(items[a]) > rate(items[b]) })
+		}
+		for n, i := range items {
+			if placed[i] {
+				continue
+			}
+			placed[i] = true
+			branch, next := "", ""
+			if !root {
+				branch, next = indent+"├ ", indent+"│ "
+				if n == len(items)-1 {
+					branch, next = indent+"└ ", indent+"  "
+				}
+			}
+			view, branches = append(view, i), append(branches, branch)
+			walk(children[i], next, false)
+		}
+	}
+	walk(children[top], "", true)
+	// Only a damaged file has targets that lead to each other in a circle.
+	for _, i := range listed {
+		walk([]int{i}, "", true)
+	}
+	return view, branches
+}
+
+// sanTag marks a target that was found on a certificate.
+func sanTag(r model.TargetResult) string {
+	if r.DiscoveredVia == model.ViaSAN {
+		return " SAN"
+	}
+	return ""
+}
+
+// foundVia says how a target was discovered, or "" when that is not recorded.
+func foundVia(r model.TargetResult) string {
+	switch r.DiscoveredVia {
+	case model.ViaSAN:
+		return "certificate SAN on " + r.DiscoveredFrom
+	case model.ViaEnumeration:
+		return "enumeration of " + r.DiscoveredFrom
+	}
+	return ""
 }
 
 // worstSeverities is the highest severity among each result's open findings,
@@ -112,8 +207,14 @@ func (m Model) legend() string {
 // listed returns the current view, recomputing it when the results changed
 // since it was last stored.
 func (m *Model) listed() []int {
+	view, _ := m.rows()
+	return view
+}
+
+// rows is listed with the tree branch of each row.
+func (m *Model) rows() ([]int, []string) {
 	if m.out != nil && m.viewOut == m.out && m.viewLen == len(m.out.Results) {
-		return m.view
+		return m.view, m.tree
 	}
 	return m.computeView()
 }
@@ -125,7 +226,14 @@ func (m *Model) rebuildView() {
 	if r, ok := m.selected(); ok {
 		keep = r.Target
 	}
-	m.view, m.viewOut, m.viewLen = m.computeView(), m.out, 0
+	m.rebuildViewOn(keep)
+}
+
+// rebuildViewOn is rebuildView with the selection put on the target keep. It is
+// for callers that changed the results, after which the old cursor is useless.
+func (m *Model) rebuildViewOn(keep string) {
+	m.view, m.tree = m.computeView()
+	m.viewOut, m.viewLen = m.out, 0
 	m.cursor, m.worst = 0, nil
 	if m.out == nil {
 		return

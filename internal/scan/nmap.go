@@ -51,7 +51,8 @@ type nmapPort struct {
 	Protocol string `xml:"protocol,attr"`
 	PortID   string `xml:"portid,attr"`
 	State    struct {
-		State string `xml:"state,attr"`
+		State  string  `xml:"state,attr"`
+		Reason *string `xml:"reason,attr"`
 	} `xml:"state"`
 	Service *struct {
 		Name      *string `xml:"name,attr"`
@@ -84,6 +85,25 @@ type Result struct {
 	Errors []string
 }
 
+// service converts a scanned port, with its script results.
+func (p nmapPort) service(id int) model.Service {
+	proto := p.Protocol
+	if proto == "" {
+		proto = "tcp"
+	}
+	svc := model.Service{Port: id, Protocol: proto, State: p.State.State}
+	if p.Service != nil {
+		svc.Name, svc.Product, svc.Version = p.Service.Name, p.Service.Product, p.Service.Version
+		svc.Extrainfo, svc.Tunnel, svc.Confidence = p.Service.Extrainfo, p.Service.Tunnel, p.Service.Conf
+	}
+	for _, s := range p.Scripts {
+		if sid := strings.TrimSpace(s.ID); sid != "" {
+			svc.NSE = append(svc.NSE, model.NSEEntry{Port: id, ScriptID: sid, Output: strings.TrimSpace(s.Output)})
+		}
+	}
+	return svc
+}
+
 // ParseXML parses nmap -oX output.
 func ParseXML(data []byte) (Result, error) {
 	var run nmapRun
@@ -106,22 +126,8 @@ func ParseXML(data []byte) (Result, error) {
 				seen[id] = true
 				res.OpenPorts = append(res.OpenPorts, id)
 			}
-			proto := p.Protocol
-			if proto == "" {
-				proto = "tcp"
-			}
-			svc := model.Service{Port: id, Protocol: proto, State: p.State.State}
-			if p.Service != nil {
-				svc.Name, svc.Product, svc.Version = p.Service.Name, p.Service.Product, p.Service.Version
-				svc.Extrainfo, svc.Tunnel, svc.Confidence = p.Service.Extrainfo, p.Service.Tunnel, p.Service.Conf
-			}
-			for _, s := range p.Scripts {
-				if id := strings.TrimSpace(s.ID); id != "" {
-					e := model.NSEEntry{Port: svc.Port, ScriptID: id, Output: strings.TrimSpace(s.Output)}
-					svc.NSE = append(svc.NSE, e)
-					res.NSE = append(res.NSE, e)
-				}
-			}
+			svc := p.service(id)
+			res.NSE = append(res.NSE, svc.NSE...)
 			res.Services = append(res.Services, svc)
 		}
 		for _, s := range h.HostScripts {
@@ -208,29 +214,11 @@ func run(ctx context.Context, exec execx.Runner, cfg *config.Config, tmpDir, hos
 		r.Errors = []string{label + ": " + fmt.Sprintf(format, a...)}
 		return r
 	}
-	f, err := os.CreateTemp(tmpDir, "nmap-*.xml")
+	data, err := nmapXML(ctx, exec, tmpDir, timeout, func(xmlPath string) []string {
+		return Args(cfg, ScanType(), xmlPath, hostname, ports, detail, timeout)
+	})
 	if err != nil {
-		return fail("cannot create temp file: %v", err)
-	}
-	path := f.Name()
-	f.Close()
-	defer os.Remove(path)
-
-	cctx, cancel := contextWithTimeout(ctx, timeout+10)
-	defer cancel()
-	out, err := exec(cctx, "nmap", Args(cfg, ScanType(), filepath.Clean(path), hostname, ports, detail, timeout)...)
-	if err != nil {
-		if cctx.Err() != nil && ctx.Err() == nil {
-			return fail("nmap did not finish within %ds", timeout+10)
-		}
-		return fail("nmap failed: %v", err)
-	}
-	if out.ExitCode != 0 {
-		return fail("nmap exited %d: %s", out.ExitCode, firstLine(out.Stderr))
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return fail("cannot read nmap output: %v", err)
+		return fail("%v", err)
 	}
 	res, err := ParseXML(data)
 	if err != nil {
@@ -240,6 +228,36 @@ func run(ctx context.Context, exec execx.Runner, cfg *config.Config, tmpDir, hos
 		return fail("nmap reported no host (host timeout after %ds?)", timeout)
 	}
 	return res
+}
+
+// nmapXML runs nmap with the arguments args builds for an output path, and
+// returns the XML it wrote there.
+func nmapXML(ctx context.Context, exec execx.Runner, tmpDir string, timeout int, args func(xmlPath string) []string) ([]byte, error) {
+	f, err := os.CreateTemp(tmpDir, "nmap-*.xml")
+	if err != nil {
+		return nil, fmt.Errorf("cannot create temp file: %v", err)
+	}
+	path := filepath.Clean(f.Name())
+	f.Close()
+	defer os.Remove(path)
+
+	cctx, cancel := contextWithTimeout(ctx, timeout+10)
+	defer cancel()
+	out, err := exec(cctx, "nmap", args(path)...)
+	if err != nil {
+		if cctx.Err() != nil && ctx.Err() == nil {
+			return nil, fmt.Errorf("nmap did not finish within %ds", timeout+10)
+		}
+		return nil, fmt.Errorf("nmap failed: %v", err)
+	}
+	if out.ExitCode != 0 {
+		return nil, fmt.Errorf("nmap exited %d: %s", out.ExitCode, firstLine(out.Stderr))
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read nmap output: %v", err)
+	}
+	return data, nil
 }
 
 func firstLine(s string) string {

@@ -116,11 +116,27 @@ type TLSCertificate struct {
 	Issuer                  string   `json:"issuer"`
 	Subject                 string   `json:"subject"`
 	SubjectAlternativeNames []string `json:"subject_alternative_names"`
-	Thumbprint              string   `json:"thumbprint"`
-	Expiration              string   `json:"expiration"`
-	Expired                 bool     `json:"expired"`
-	ExpiresSoon             bool     `json:"expires_soon"`
-	DaysUntilExpiration     *int     `json:"days_until_expiration"`
+	SubjectAlternativeIPs   []string `json:"subject_alternative_ips,omitempty"`
+	// SANFindings lists the names that do not fit the target.
+	SANFindings         []SANFinding `json:"san_findings,omitempty"`
+	Thumbprint          string       `json:"thumbprint"`
+	Expiration          string       `json:"expiration"`
+	Expired             bool         `json:"expired"`
+	ExpiresSoon         bool         `json:"expires_soon"`
+	DaysUntilExpiration *int         `json:"days_until_expiration"`
+}
+
+// Kinds of SANFinding.
+const (
+	SANUnrelated = "unrelated_domain" // a domain with no visible link to the target
+	SANSibling   = "sibling_domain"   // the target's name under another suffix, such as example.net for example.com
+	SANInternal  = "internal_name"    // a name or address that only means something on a private network
+)
+
+// SANFinding is one certificate name that does not fit the target.
+type SANFinding struct {
+	Name string `json:"name"`
+	Kind string `json:"kind"`
 }
 
 // HeaderResult is the assessment of one security header.
@@ -158,6 +174,7 @@ type HeaderFinding struct {
 
 // PHPFinding is a banner-based PHP CVE exposure observation.
 type PHPFinding struct {
+	Name            string  `json:"name,omitempty"` // "PHP2Shell" for its two CVEs
 	CVE             string  `json:"cve"`
 	Version         string  `json:"version"`
 	Assessment      string  `json:"assessment"`
@@ -265,18 +282,49 @@ type WAFResult struct {
 	Endpoints []WAFEndpoint `json:"endpoints"`
 }
 
+// VPNPort is the UDP scan result for one VPN port. Unlike Service, it is
+// recorded in every state: "open|filtered" means only that nothing replied.
+type VPNPort struct {
+	Service
+	VPNService string  `json:"vpn_service"` // ike, l2tp or ipsec-nat-t
+	Reason     *string `json:"reason"`      // nmap's reason for the state
+}
+
+// VPNResult is the per-target VPN exposure container.
+type VPNResult struct {
+	Checked  bool      `json:"checked"`
+	UDPPorts []VPNPort `json:"udp_ports"`
+	Errors   []string  `json:"errors"`
+}
+
+// Open returns the UDP ports that replied.
+func (v VPNResult) Open() []VPNPort {
+	var out []VPNPort
+	for _, p := range v.UDPPorts {
+		if p.State == "open" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // TargetResult is everything learned about one hostname.
 type TargetResult struct {
-	Target    string `json:"target"`
-	IPAddress string `json:"ipaddress"`
-	Resolved  bool   `json:"resolved"`
-	Connected bool   `json:"connected"`
+	Target string `json:"target"`
+	// DiscoveredFrom is the host or zone that led to this target, and
+	// DiscoveredVia how. Both are empty for a zone given by the operator.
+	DiscoveredFrom string `json:"discovered_from,omitempty"`
+	DiscoveredVia  string `json:"discovered_via,omitempty"`
+	IPAddress      string `json:"ipaddress"`
+	Resolved       bool   `json:"resolved"`
+	Connected      bool   `json:"connected"`
 	// WebServer is the web server software and version the target discloses
 	// (Server header, else nmap's product), or null when none was seen.
 	WebServer       *string          `json:"web_server"`
 	Ports           []int            `json:"ports"`
 	Services        []Service        `json:"services"`
 	TLSCertificates []TLSCertificate `json:"tls_certificates"`
+	VPN             VPNResult        `json:"vpn"`
 	WAF             WAFResult        `json:"waf"`
 	HTTP            HTTPResult       `json:"http"`
 	NSE             []NSEEntry       `json:"nse"`
@@ -287,6 +335,12 @@ type TargetResult struct {
 	// could only flag for checking. Absent when there are none.
 	Verification []Verification `json:"verification,omitempty"`
 }
+
+// Values of TargetResult.DiscoveredVia.
+const (
+	ViaEnumeration = "enumeration"     // passive, DNS or vhost enumeration of the zone
+	ViaSAN         = "certificate_san" // a name on DiscoveredFrom's certificate
+)
 
 // Verification is a recorded sign-off on one check for one target.
 type Verification struct {

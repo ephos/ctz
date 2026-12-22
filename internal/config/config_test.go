@@ -133,3 +133,31 @@ func TestHeadlessBrowserDependency(t *testing.T) {
 		t.Errorf("Chrome should satisfy the browser requirement: %+v", d)
 	}
 }
+
+func TestVPNNeedsRootAndAddsPPTP(t *testing.T) {
+	defer func(f func() int) { geteuid = f }(geteuid)
+	validate := func(uid int, ports string) (string, error) {
+		geteuid = func() int { return uid }
+		c := Default()
+		c.Domain, c.VPN, c.Ports = "example.com", true, ports
+		err := c.Validate()
+		return c.Ports, err
+	}
+	if _, err := validate(1000, "443"); err == nil || !strings.Contains(err.Error(), "requires root") {
+		t.Errorf("non-root: err = %v", err)
+	}
+	for in, want := range map[string]string{"443": "443,1723", "1723, 443": "1723,443", "17230": "17230,1723", DefaultPorts: DefaultPorts} {
+		if got, err := validate(0, in); err != nil || got != want {
+			t.Errorf("ports %q = %q, %v; want %q", in, got, err, want)
+		}
+	}
+}
+
+func TestPHP2ShellImpliesHTTPEvidence(t *testing.T) {
+	c := Default()
+	c.PHP2Shell = true
+	c.ApplyImplied()
+	if !c.HTTPEvidence {
+		t.Error("--php2shell should turn HTTP evidence on")
+	}
+}

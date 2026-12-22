@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -238,6 +239,17 @@ func TestPHPBanner(t *testing.T) {
 	} {
 		if got := PHPBanner(c.h); got != c.want {
 			t.Errorf("PHPBanner(%v) = %q, want %q", c.h, got, c.want)
+		}
+	}
+}
+
+func TestPHP2ShellNamesOnlyItsCVEs(t *testing.T) {
+	for _, f := range assess("7.4.33") {
+		if want := strings.HasPrefix(f.CVE, "CVE-2026-1096"); (f.Name == PHP2Shell) != want {
+			t.Errorf("%s: name = %q", f.CVE, f.Name)
+		}
+		if want := f.CVE != "CVE-2026-129289"; strings.Contains(f.Recommendation, "session.upload_progress.enabled=0") != want {
+			t.Errorf("%s: recommendation = %q", f.CVE, f.Recommendation)
 		}
 	}
 }

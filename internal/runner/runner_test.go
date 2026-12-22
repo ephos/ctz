@@ -710,3 +710,44 @@ func TestCancelledTargetIsNotCheckpointed(t *testing.T) {
 		t.Errorf("the interrupted target must not be recorded as finished:\n%s", data)
 	}
 }
+
+// A host that only answers on a VPN UDP port has something to report, so
+// --connected-only keeps it.
+func TestRunVPN(t *testing.T) {
+	cfg := config.Default()
+	cfg.Domain, cfg.Ports, cfg.VPN, cfg.ConnectedOnly = "localhost", "1", true, true
+	base := fakeExec("1")
+	exec := func(ctx context.Context, name string, args ...string) (execx.Result, error) {
+		if name != "nmap" {
+			return base(ctx, name, args...)
+		}
+		xml := `<nmaprun><host></host></nmaprun>`
+		if args[0] == "-sU" {
+			xml = `<nmaprun><host><ports><port protocol="udp" portid="500"><state state="open" reason="udp-response"/></port></ports></host></nmaprun>`
+		}
+		for i, a := range args {
+			if a == "-oX" {
+				return execx.Result{}, os.WriteFile(args[i+1], []byte(xml), 0o600)
+			}
+		}
+		return execx.Result{}, errors.New("no -oX")
+	}
+	out, err := (&Runner{Cfg: cfg, Exec: exec}).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Results) != 1 || out.Results[0].Connected || len(out.Results[0].VPN.Open()) != 1 {
+		t.Fatalf("results = %+v", out.Results)
+	}
+	if hs := out.PrioritizationHint; len(hs) != 1 || hs[0].Category != "vpn" {
+		t.Errorf("hints = %+v", hs)
+	}
+	if on, _ := out.ToolMetadata.FeaturesEnabled.Get("vpn"); !on {
+		t.Error("features_enabled should list vpn")
+	}
+	// Checkpoints from before --vpn existed must still match when it is off.
+	off := config.Default()
+	if _, ok := checkpointOptions(&off, nil)["vpn"]; ok || checkpointOptions(&cfg, nil)["vpn"] != "true" {
+		t.Error("vpn should be a checkpoint option only when on")
+	}
+}

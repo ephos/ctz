@@ -68,6 +68,9 @@ func renderDetail(out *model.Output, r model.TargetResult, tab, width int, filte
 func renderOverview(r model.TargetResult, nr nseRun, width int) string {
 	var b strings.Builder
 	b.WriteString(styleHeading.Render(r.Target) + "\n\n")
+	if v := foundVia(r); v != "" {
+		kv(&b, "Found via", v)
+	}
 	if !r.Resolved {
 		b.WriteString(styleWarn.Render("Did not resolve.") + "\n")
 		return b.String()
@@ -106,6 +109,12 @@ func renderOverview(r model.TargetResult, nr nseRun, width int) string {
 	}
 	if v := iisSummary(r); v != "" {
 		kv(&b, "NemesIIS", v)
+	}
+	if v := vpnSummary(r); v != "" {
+		kv(&b, "VPN (UDP)", v)
+	}
+	for _, e := range r.VPN.Errors {
+		kv(&b, "VPN issue", styleWarn.Render(e))
 	}
 	b.WriteString("\n" + styleHeading.Render("Open ports") + "\n")
 	if len(r.Services) == 0 {
@@ -191,11 +200,30 @@ func writeScripts(b *strings.Builder, indent string, entries []model.NSEEntry, w
 	}
 }
 
+// vpnSummary lists the VPN UDP ports and their states; empty when they were not
+// probed. A port that did not reply may be open or firewalled.
+func vpnSummary(r model.TargetResult) string {
+	var parts []string
+	for _, p := range r.VPN.UDPPorts {
+		s := fmt.Sprintf("%d %s ", p.Port, p.VPNService)
+		switch p.State {
+		case "open":
+			s = styleWarn.Render(s + "open")
+		case "open|filtered":
+			s += styleSubtle.Render("no reply")
+		default:
+			s += styleSubtle.Render(p.State)
+		}
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, " · ")
+}
+
 // phpState is what HTTP evidence says about PHP for one target.
 type phpState struct {
 	checked bool     // HTTP evidence ran
 	version string   // banner version, or ""
-	cves    []string // CVEs the banner version is flagged for
+	cves    []string // CVEs the banner version is flagged for, after their nickname if any
 }
 
 func phpInfo(r model.TargetResult) phpState {
@@ -204,8 +232,12 @@ func phpInfo(r model.TargetResult) phpState {
 		if len(e.PHPCVEFindings) > 0 {
 			st.version = e.PHPCVEFindings[0].Version
 			st.cves = nil
-			for _, f := range e.PHPCVEFindings {
-				st.cves = append(st.cves, f.CVE)
+			for i, f := range e.PHPCVEFindings {
+				cve := f.CVE
+				if f.Name != "" && (i == 0 || e.PHPCVEFindings[i-1].Name != f.Name) {
+					cve = f.Name + " " + cve
+				}
+				st.cves = append(st.cves, cve)
 			}
 			return st
 		}
@@ -337,6 +369,28 @@ func firstLine(s string) string {
 	return l
 }
 
+// oddNames describes the certificate names that do not fit the target, one
+// line per kind.
+func oddNames(c model.TLSCertificate) []string {
+	var out []string
+	for _, k := range []struct{ kind, label string }{
+		{model.SANUnrelated, "unrelated domain, not scanned: "},
+		{model.SANInternal, "internal name: "},
+		{model.SANSibling, "same name, other TLD, not scanned: "},
+	} {
+		var names []string
+		for _, f := range c.SANFindings {
+			if f.Kind == k.kind {
+				names = append(names, f.Name)
+			}
+		}
+		if len(names) > 0 {
+			out = append(out, k.label+strings.Join(names, ", "))
+		}
+	}
+	return out
+}
+
 func renderTLS(r model.TargetResult) string {
 	if len(r.TLSCertificates) == 0 {
 		return styleSubtle.Render("No TLS certificates observed.")
@@ -350,6 +404,12 @@ func renderTLS(r model.TargetResult) string {
 		kv(&b, "Subject", c.Subject)
 		kv(&b, "Issuer", c.Issuer)
 		kv(&b, "SANs", strings.Join(c.SubjectAlternativeNames, ", "))
+		if len(c.SubjectAlternativeIPs) > 0 {
+			kv(&b, "SAN IPs", strings.Join(c.SubjectAlternativeIPs, ", "))
+		}
+		for _, l := range oddNames(c) {
+			kv(&b, "Odd SANs", styleWarn.Render(l))
+		}
 		kv(&b, "Thumbprint", c.Thumbprint)
 		exp := c.Expiration
 		switch {
@@ -410,7 +470,7 @@ func renderHTTP(r model.TargetResult) string {
 			kv(&b, "Node2Shell", nodeSummary(model.TargetResult{HTTP: model.HTTPResult{Endpoints: []model.HTTPEndpoint{e}}}))
 		}
 		for _, f := range e.PHPCVEFindings {
-			fmt.Fprintf(&b, "%s PHP %s: potential %s\n", severityStyle("high").Render("[high]"), f.Version, f.CVE)
+			fmt.Fprintf(&b, "%s PHP %s: potential %s\n", severityStyle("high").Render("[high]"), f.Version, strings.TrimSpace(f.Name+" "+f.CVE))
 		}
 		for _, f := range e.SecurityHeaderFindings {
 			fmt.Fprintf(&b, "%s %s\n", severityStyle(f.SeverityHint).Render("["+f.SeverityHint+"]"), f.Title)

@@ -1,6 +1,7 @@
 package hints
 
 import (
+	"strings"
 	"testing"
 
 	"ctz/internal/model"
@@ -76,5 +77,28 @@ func TestNode2ShellHint(t *testing.T) {
 		if got := c.Sorted(); len(got) != want {
 			t.Errorf("%s: %d hints, want %d", assessment, len(got), want)
 		}
+	}
+}
+
+func TestVPNHintsOnlyForReplies(t *testing.T) {
+	port := func(n int, state string) model.VPNPort {
+		return model.VPNPort{Service: model.Service{Port: n, Protocol: "udp", State: state}}
+	}
+	c := &Collector{}
+	c.Exposure("h", []int{1723})
+	c.VPN("h", model.VPNResult{UDPPorts: []model.VPNPort{port(500, "open"), port(1701, "open|filtered"), port(4500, "closed")}})
+	hs := c.All()
+	if len(hs) != 2 || *hs[0].Port != 1723 || hs[0].SeverityHint != "high" || *hs[1].Port != 500 || hs[1].SeverityHint != "info" || hs[1].Category != "vpn" {
+		t.Errorf("hints = %+v", hs)
+	}
+}
+
+func TestPHPHintNamesPHP2Shell(t *testing.T) {
+	c := &Collector{}
+	c.HTTP(model.HTTPEndpoint{URL: "https://h", Port: 443, PHPCVEFindings: []model.PHPFinding{
+		{Name: "PHP2Shell", CVE: "CVE-2026-109618", Version: "7.4.33"}, {CVE: "CVE-2026-115560", Version: "7.4.33"}}})
+	hs := c.All()
+	if len(hs) != 2 || !strings.Contains(hs[0].Reason, "potential PHP2Shell (CVE-2026-109618) exposure") || !strings.Contains(hs[1].Reason, "potential CVE-2026-115560 exposure") {
+		t.Errorf("hints = %+v", hs)
 	}
 }
