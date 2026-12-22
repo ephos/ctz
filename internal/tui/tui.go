@@ -112,6 +112,7 @@ type Model struct {
 	hintFilter map[hintKey]bool // list only targets with these kinds of finding; empty for all
 	priorities *priorities      // findings summary and filter popup, when open
 	browser    *browser         // saved scans popup, when open
+	resume     *resumePrompt    // unfinished scan popup, when open
 	openPath   string           // the file the results on screen were opened from or saved to; "" for none
 	unsaved    bool             // the finished scan on screen was never written out
 	detail     viewport.Model
@@ -243,14 +244,14 @@ func resumeConfig(form config.Config) (cfg config.Config, note string) {
 	cfg = saved
 	cfg.Resume, cfg.Restart = true, false
 	cfg.OutDir, cfg.IPInfoKey, cfg.Concurrency, cfg.RateDelay = form.OutDir, form.IPInfoKey, form.Concurrency, form.RateDelay
-	note = "Resuming an unfinished scan with the options it was started with, not the form's. Turn off Resume unfinished scan to start a new one."
+	note = "Resuming an unfinished scan with the options it was started with, not the form's."
 	if !complete {
 		// An earlier ctz recorded only the options that shape a result.
 		cfg.Domain, cfg.DomainsFile = form.Domain, form.DomainsFile
 		cfg.Nuclei, cfg.NucleiSeverities, cfg.NucleiTemplates, cfg.NucleiHeadless = form.Nuclei, form.NucleiSeverities, form.NucleiTemplates, form.NucleiHeadless
 		cfg.Zap, cfg.ZapImage, cfg.ZapSpiderMinutes, cfg.ZapTimeoutMinutes, cfg.ZapMaxEndpoints = form.Zap, form.ZapImage, form.ZapSpiderMinutes, form.ZapTimeoutMinutes, form.ZapMaxEndpoints
 		cfg.Whois, cfg.EnumerateFirst, cfg.OutJSON = form.Whois, form.EnumerateFirst, form.OutJSON
-		note = "Resuming an unfinished scan with the scan options it was started with; zones, nuclei, ZAP and whois come from the form. Turn off Resume unfinished scan to start a new one."
+		note = "Resuming an unfinished scan with the scan options it was started with; zones, nuclei, ZAP and whois come from the form."
 	}
 	return cfg, note
 }
@@ -329,6 +330,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if m.resume != nil {
+			return m.updateResumePrompt(msg)
+		}
 		if m.picker != nil {
 			return m.updatePicker(msg)
 		}
@@ -385,7 +389,7 @@ func (m Model) updateForm(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		m.form.err = ""
-		return m.startScan(cfg)
+		return m.requestScan(cfg)
 	}
 	return m, cmd
 }
@@ -419,7 +423,7 @@ func (m Model) updateRunning(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.phase = phaseForm
 			m.form.err = "scan cancelled; ctrl+o reviews its finished targets"
 			if m.cfg.Resume || m.cfg.OutJSON {
-				m.form.err += " · with Resume unfinished scan on, ctrl+r continues it"
+				m.form.err += " · " + checkpointHint
 			}
 			return m, nil
 		case "tab":
@@ -513,7 +517,7 @@ func (m Model) updateRunning(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.phase = phaseForm
 			m.form.err = "scan failed: " + msg.err.Error()
 			if msg.kept != "" {
-				m.form.err += " · finished targets are kept in " + msg.kept + "; run again with Resume unfinished scan on to continue"
+				m.form.err += " · finished targets are kept in " + msg.kept + "; " + checkpointHint
 			}
 			return m, nil
 		}
@@ -744,6 +748,9 @@ func (m *Model) refreshDetail() {
 func (m Model) View() string {
 	if m.showDeps {
 		return placeCentered(m.width, m.height, renderDeps(m.deps, install.DetectLocal()))
+	}
+	if m.resume != nil {
+		return placeCentered(m.width, m.height, m.renderResumePrompt())
 	}
 	if m.picker != nil {
 		return placeCentered(m.width, m.height, m.renderPicker())

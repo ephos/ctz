@@ -766,25 +766,113 @@ func TestRestoredTargetsDoNotSkewTheEstimate(t *testing.T) {
 	}
 }
 
-func TestResumeToggleSetsResumeOrRestart(t *testing.T) {
-	f := newForm()
-	var toggle *field
-	for _, fd := range f.fields {
-		if fd.label == "Resume unfinished scan" {
-			toggle = fd
+// promptModel is a form about to scan new.example into a directory that holds
+// an unfinished scan of old.example. No scan tool is run: PATH holds only a
+// stub nmap that fails.
+func promptModel(t *testing.T) (m Model, dir string) {
+	t.Helper()
+	bin := t.TempDir()
+	for _, tool := range []string{"nmap", "subfinder", "dig"} {
+		if err := os.WriteFile(filepath.Join(bin, tool), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if toggle == nil || !toggle.on {
-		t.Fatal("the resume toggle should exist and default to on")
+	t.Setenv("PATH", bin)
+	dir = t.TempDir()
+	saved := config.Default()
+	saved.Domain, saved.OutJSON = "old.example", true
+	raw, _ := json.Marshal(saved)
+	cp, err := checkpoint.Open(dir, map[string]string{"zones": "old.example"}, checkpoint.Fresh)
+	if err != nil {
+		t.Fatal(err)
 	}
-	cfg := config.Default()
-	toggle.toggle(&cfg, toggle.on)
-	if !cfg.Resume || cfg.Restart {
-		t.Errorf("on: resume=%v restart=%v", cfg.Resume, cfg.Restart)
+	cp.SaveConfig(raw)
+	cp.SaveTarget(checkpoint.Target{Target: "a.old.example", Zone: "old.example"})
+	cp.Close()
+	m = featureModel(t)
+	m.phase, m.showDeps = phaseForm, false
+	for _, fd := range m.form.fields {
+		switch fd.label {
+		case "Domain":
+			fd.input.SetValue("new.example")
+		case "Output directory":
+			fd.input.SetValue(dir)
+		}
 	}
-	toggle.toggle(&cfg, false)
-	if cfg.Resume || !cfg.Restart {
-		t.Errorf("off: resume=%v restart=%v", cfg.Resume, cfg.Restart)
+	return m, dir
+}
+
+func pressKey(m Model, k tea.KeyType) Model {
+	next, _ := m.Update(tea.KeyMsg{Type: k})
+	return next.(Model)
+}
+
+func TestRunAsksBeforeTouchingAnUnfinishedScan(t *testing.T) {
+	m, dir := promptModel(t)
+	m = pressKey(m, tea.KeyCtrlR)
+	if m.resume == nil || m.phase != phaseForm {
+		t.Fatalf("an unfinished scan must be asked about: phase=%v err=%q", m.phase, m.form.err)
+	}
+	for _, want := range []string{"Unfinished scan found", "old.example", "1 target(s)", "Resume it", "Discard it"} {
+		if !strings.Contains(m.View(), want) {
+			t.Errorf("popup lacks %q:\n%s", want, m.View())
+		}
+	}
+	m = pressKey(m, tea.KeyEsc)
+	if m.resume != nil || m.phase != phaseForm {
+		t.Error("esc should go back to the form")
+	}
+	if info, ok, _ := checkpoint.Inspect(dir); !ok || info.Done != 1 {
+		t.Error("esc must leave the checkpoint alone")
+	}
+}
+
+func TestResumePromptResumesByDefault(t *testing.T) {
+	m, _ := promptModel(t)
+	m = pressKey(pressKey(m, tea.KeyCtrlR), tea.KeyEnter)
+	if m.phase != phaseRunning {
+		t.Fatalf("scan not started: %q", m.form.err)
+	}
+	defer waitDone(m)
+	if m.cfg.Domain != "old.example" || !m.cfg.Resume {
+		t.Errorf("should continue the old scan: domain=%q resume=%v", m.cfg.Domain, m.cfg.Resume)
+	}
+}
+
+func TestResumePromptDiscardStartsTheFormsScan(t *testing.T) {
+	m, dir := promptModel(t)
+	m = pressKey(pressKey(pressKey(m, tea.KeyCtrlR), tea.KeyDown), tea.KeyEnter)
+	if m.phase != phaseRunning {
+		t.Fatalf("scan not started: %q", m.form.err)
+	}
+	if m.cfg.Domain != "new.example" {
+		t.Errorf("should scan the form's zone, got %q", m.cfg.Domain)
+	}
+	waitDone(m)
+	if info, ok, _ := checkpoint.Inspect(dir); ok && (info.Done != 0 || info.Zones[0] != "new.example") {
+		t.Errorf("the old checkpoint should be gone: %+v", info)
+	}
+}
+
+func TestRunWithoutAnUnfinishedScanDoesNotAsk(t *testing.T) {
+	m, dir := promptModel(t)
+	if err := checkpoint.Discard(dir); err != nil {
+		t.Fatal(err)
+	}
+	m = pressKey(m, tea.KeyCtrlR)
+	if m.resume != nil || m.phase != phaseRunning {
+		t.Fatalf("should start at once: phase=%v err=%q", m.phase, m.form.err)
+	}
+	waitDone(m)
+}
+
+// waitDone cancels a started scan and waits for it to end.
+func waitDone(m Model) {
+	m.cancel()
+	for {
+		if _, ok := (<-m.events).(doneMsg); ok {
+			return
+		}
 	}
 }
 
